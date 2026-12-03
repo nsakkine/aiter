@@ -177,6 +177,77 @@ def test_lse_merge_addresses_past_2_31_elements(sequence, heads, splits):
     assert torch.equal(lse[0], partial_lse[-1])
 
 
+def _counters(values):
+    """int32 arrival counters with the given values, and the int64 tensor of their addresses."""
+    counters = torch.tensor(values, dtype=torch.int32, device="cuda")
+    addresses = counters.data_ptr() + 4 * torch.arange(
+        len(values), dtype=torch.int64, device="cuda"
+    )
+    return counters, addresses
+
+
+@pytest.mark.parametrize(
+    "values,target",
+    [
+        pytest.param([3, 3, 3], 3, id="equal"),
+        pytest.param([7, 4, 9], 4, id="past"),
+        pytest.param([5, -2], (1 << 32) + 5 - 7, id="wrapped"),
+    ],
+)
+def test_lse_merge_wait_reached_matches_no_wait(values, target):
+    """Counters that already reach the target (modulo 2^32) let the merge run unchanged."""
+    torch.manual_seed(0)
+    batch, splits, sequence, heads = 1, 3, 300, 2
+    partial_out, partial_lse = _partials(
+        batch, splits, sequence, heads, 128, torch.bfloat16
+    )
+    expected = torch.empty(
+        (batch, sequence, heads, 128), dtype=torch.bfloat16, device="cuda"
+    )
+    lse_merge(partial_out, partial_lse, expected)
+    _storage, addresses = _counters(values)
+    err = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.full_like(expected, float("nan"))
+
+    lse_merge(partial_out, partial_lse, out, wait=(addresses, target, err))
+
+    torch.cuda.synchronize()
+    assert err.item() == 0
+    assert torch.equal(out, expected)
+
+
+def test_lse_merge_waits_for_late_partials():
+    """The merge starts while its inputs are NaN and their counters are below the target.
+    Another stream then writes the inputs and bumps the counters. A merge that reads before
+    the counters arrive returns NaN."""
+    torch.manual_seed(0)
+    batch, splits, sequence, heads = 1, 2, 64, 2
+    partial_out, partial_lse = _partials(
+        batch, splits, sequence, heads, 128, torch.bfloat16
+    )
+    late_out = torch.full_like(partial_out, float("nan"))
+    late_lse = torch.full_like(partial_lse, float("nan"))
+    counters, addresses = _counters([0, 0])
+    err = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.empty(
+        (batch, sequence, heads, 128), dtype=torch.bfloat16, device="cuda"
+    )
+    torch.cuda.synchronize()
+
+    lse_merge(late_out, late_lse, out, wait=(addresses, 1, err))
+    writer = torch.cuda.Stream()
+    with torch.cuda.stream(writer):
+        torch.cuda._sleep(50_000_000)
+        late_out.copy_(partial_out)
+        late_lse.copy_(partial_lse)
+        counters.add_(1)
+    torch.cuda.synchronize()
+
+    assert err.item() == 0
+    reference_out, _ = _reference(partial_out, partial_lse, batch)
+    torch.testing.assert_close(out.float(), reference_out, atol=1e-2, rtol=1e-2)
+
+
 def _bad_call(case):
     """Arguments for one malformed call; every other argument is valid."""
     batch, splits, sequence, heads, head_dim = 2, 2, 16, 2, 128
@@ -199,7 +270,16 @@ def _bad_call(case):
         partial_out = partial_out.transpose(1, 3).contiguous().transpose(1, 3)
     elif case == "power of two":
         partial_out, out = partial_out[..., :96], out[..., :96]
-    return partial_out, partial_lse, out, lse
+    wait = None
+    _, addresses = _counters([0, 0])
+    err = torch.zeros(1, dtype=torch.int32, device="cuda")
+    if case == "wait addresses":
+        wait = (addresses.to(torch.int32), 0, err)
+    elif case == "wait err":
+        wait = (addresses, 0, err.to(torch.int64))
+    elif case == "wait tensors":
+        wait = (addresses.cpu(), 0, err)
+    return partial_out, partial_lse, out, lse, wait
 
 
 @pytest.mark.parametrize(
@@ -211,6 +291,9 @@ def _bad_call(case):
         "lse must be",
         "contiguous last dimension",
         "power of two",
+        "wait addresses",
+        "wait err",
+        "wait tensors",
     ],
 )
 def test_lse_merge_rejects_malformed_arguments(case):
