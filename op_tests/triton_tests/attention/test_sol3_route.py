@@ -19,6 +19,8 @@ SHAPES = [
     (1, 512, 2048, 2, 1),
     (1, 300, 4133, 8, 1),
 ]
+# The BF16 row pools 64-key blocks, the MXFP6 row 128-key ones.
+BLOCK_NS = [SOL3_TS_KV, 128]
 
 
 @pytest.fixture(autouse=True)
@@ -121,15 +123,20 @@ def _per_head(q, k, v):
             yield b, h, q[b, :, h], k[b, :, h // gqa], v[b, :, h // gqa]
 
 
+@pytest.mark.parametrize("block_n", BLOCK_NS)
 @pytest.mark.parametrize("batch,seqlen_q,seqlen_k,nhead_q,nhead_kv", SHAPES)
-def test_block_routing_matches_reference(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv):
+def test_block_routing_matches_reference(
+    batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, block_n
+):
     q, k, v = _operands(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv)
-    plan = sol3_prepare(q, k, v, beta2=0.25, token_capacity=q.numel())
+    plan = sol3_prepare(
+        q, k, v, beta2=0.25, BLOCK_N=block_n, token_capacity=q.numel()
+    )
     scale = q.shape[-1] ** -0.5
     flips = total = 0
     for b, h, qh, kh, vh in _per_head(q, k, v):
         full, mixed, _ = _reference_blocks(
-            qh, kh, vh, 1.9, 0.25, scale, SOL3_TS_QO, SOL3_TS_KV
+            qh, kh, vh, 1.9, 0.25, scale, SOL3_TS_QO, block_n
         )
         flips += (full != plan["full_mask"][b, h]).sum().item()
         flips += (mixed != plan["mixed_mask"][b, h]).sum().item()
@@ -139,12 +146,13 @@ def test_block_routing_matches_reference(batch, seqlen_q, seqlen_k, nhead_q, nhe
     assert (~plan["full_mask"] & ~plan["mixed_mask"]).any(), "no Pure block"
 
 
+@pytest.mark.parametrize("block_n", BLOCK_NS)
 @pytest.mark.parametrize("batch,seqlen_q,seqlen_k,nhead_q,nhead_kv", SHAPES)
 def test_token_selection_matches_reference(
-    batch, seqlen_q, seqlen_k, nhead_q, nhead_kv
+    batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, block_n
 ):
     q, k, v = _operands(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, seed=1)
-    plan = sol3_prepare(q, k, v, token_capacity=q.numel())
+    plan = sol3_prepare(q, k, v, BLOCK_N=block_n, token_capacity=q.numel())
     assert plan["token_overflow"].item() == 0
     selected = _selected(plan, seqlen_k)
     nq = plan["num_q_tiles"]
@@ -152,21 +160,22 @@ def test_token_selection_matches_reference(
     flips = eligible = 0
     for b, h, qh, kh, vh in _per_head(q, k, v):
         _, _, qm = _reference_blocks(
-            qh, kh, vh, 1.9, 0.0, scale, SOL3_TS_QO, SOL3_TS_KV
+            qh, kh, vh, 1.9, 0.0, scale, SOL3_TS_QO, block_n
         )
         mixed = plan["mixed_mask"][b, h]
-        ref = _reference_tokens(qm, kh, mixed, 1.125, scale, SOL3_TS_KV)
+        ref = _reference_tokens(qm, kh, mixed, 1.125, scale, block_n)
         w = (b * q.shape[2] + h) * nq
         flips += (ref != selected[w : w + nq]).sum().item()
-        eligible += mixed.sum().item() * SOL3_TS_KV
+        eligible += mixed.sum().item() * block_n
     assert selected.any()
     assert flips <= 1e-4 * eligible, f"{flips} of {eligible} eligible keys differ"
 
 
+@pytest.mark.parametrize("block_n", BLOCK_NS)
 @pytest.mark.parametrize("batch,seqlen_q,seqlen_k,nhead_q,nhead_kv", SHAPES)
-def test_kernel_inputs_agree(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv):
+def test_kernel_inputs_agree(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, block_n):
     q, k, v = _operands(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, seed=2)
-    plan = sol3_prepare(q, k, v)
+    plan = sol3_prepare(q, k, v, BLOCK_N=block_n)
     nk = plan["num_kv_blocks"]
     full = plan["full_mask"].reshape(-1, nk)
     mixed = plan["mixed_mask"].reshape(-1, nk)
@@ -181,18 +190,19 @@ def test_kernel_inputs_agree(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv):
     counts = plan["token_count"]
     assert torch.equal(plan["token_start"], (torch.cumsum(counts, 0) - counts).int())
     assert selected.sum(1).int().equal(counts)
-    tok_block = torch.arange(seqlen_k, device="cuda") // SOL3_TS_KV
+    tok_block = torch.arange(seqlen_k, device="cuda") // block_n
     assert not (selected & ~mixed[:, tok_block]).any(), "a key outside a Mixed block"
 
-    pad = nk * SOL3_TS_KV - seqlen_k
+    pad = nk * block_n - seqlen_k
     per_block = (
-        torch.nn.functional.pad(selected, (0, pad)).view(-1, nk, SOL3_TS_KV).sum(-1)
+        torch.nn.functional.pad(selected, (0, pad)).view(-1, nk, block_n).sum(-1)
     )
-    block_len = (seqlen_k - torch.arange(nk, device="cuda") * SOL3_TS_KV).clamp(
-        max=SOL3_TS_KV
+    block_len = (seqlen_k - torch.arange(nk, device="cuda") * block_n).clamp(
+        max=block_n
     )
     remaining = plan["block_remaining"]
-    assert remaining.shape[1] == plan["remaining_Ds"] and plan["remaining_Ds"] % 64 == 0
+    assert remaining.shape[1] == plan["remaining_Ds"]
+    assert plan["remaining_Ds"] % block_n == 0
     assert torch.equal(
         remaining[:, :nk].long(), torch.where(full, 0, block_len - per_block)
     )

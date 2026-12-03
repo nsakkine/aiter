@@ -366,8 +366,9 @@ def _sol3_token_kernel(
     the score shift in PASS 0 and the cut in PASS 1.
     PASS 0 writes each row's eligible key count and the sums of the shifted scores and of their
     squares to stats (items, num_spans, 3). PASS 1 writes, per block, the number of keys above the
-    cut to count (items, num_kv_blocks) and their bit mask to bits (items, num_kv_blocks, 2) int32,
-    bit t of word w for key block * BLOCK_N + w * BLOCK_N / 2 + t. A chunk with no Mixed block
+    cut to count (items, num_kv_blocks) and their bit mask to bits (items, num_kv_blocks, WORDS)
+    int32, bit t of word w for key block * BLOCK_N + w * BLOCK_N / WORDS + t, where
+    WORDS = max(2, BLOCK_N / 32). A chunk with no Mixed block
     reads no keys; PASS 1 writes its counts as 0 and leaves its bits unset.
     """
     NB: tl.constexpr = BLOCK_T // BLOCK_N
@@ -390,14 +391,17 @@ def _sol3_token_kernel(
     k_base = k_ptr + b.to(tl.int64) * stride_k_b + hk.to(tl.int64) * stride_k_h
     mixed_row = mixed_ptr + items * num_kv_blocks
     row_value = tl.load(row_ptr + items, mask=row_ok, other=0.0)
-    HALF: tl.constexpr = BLOCK_N // 2
-    lane_bit = tl.full([HALF], 1, tl.int32) << tl.arange(0, HALF)
+    WORDS: tl.constexpr = max(2, BLOCK_N // 32)
+    WORD_BITS: tl.constexpr = BLOCK_N // WORDS
+    lane_bit = tl.full([WORD_BITS], 1, tl.int32) << tl.arange(0, WORD_BITS)
     # Under torch.compile score_scale arrives as fp64.
     scale = score_scale.to(tl.float32)
 
+    # PASS 0 sums per element and reduces once after the span: a row reduction per tile costs more
+    # than the tile's dot. The count is per block, from the Mixed flags and the block lengths.
     cnt = tl.zeros([BLOCK_I], dtype=tl.float32)
-    s1 = tl.zeros([BLOCK_I], dtype=tl.float32)
-    s2 = tl.zeros([BLOCK_I], dtype=tl.float32)
+    s1 = tl.zeros([BLOCK_I, BLOCK_T], dtype=tl.float32)
+    s2 = tl.zeros([BLOCK_I, BLOCK_T], dtype=tl.float32)
     for c in range(CHUNKS):
         chunk = span * CHUNKS + c
         blocks = chunk * NB + tl.arange(0, NB)
@@ -425,9 +429,15 @@ def _sol3_token_kernel(
             )
             if PASS == 0:
                 x = tl.where(elig, score - row_value[:, None], 0.0)
-                cnt += tl.sum(elig.to(tl.float32), 1)
-                s1 += tl.sum(x, 1)
-                s2 += tl.sum(x * x, 1)
+                block_len = tl.minimum(
+                    tl.maximum(seqlen_k - blocks * BLOCK_N, 0), BLOCK_N
+                )
+                cnt += tl.sum(
+                    (tile_mixed != 0).to(tl.float32) * block_len[None, :].to(tl.float32),
+                    1,
+                )
+                s1 += x
+                s2 += x * x
             else:
                 chosen = tl.reshape(
                     (elig & (score > row_value[:, None])).to(tl.int32),
@@ -435,14 +445,17 @@ def _sol3_token_kernel(
                 )
                 tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
                 tl.store(count_ptr + tile_off, tl.sum(chosen, 2), mask=tile_ok)
-                halves = (
-                    tl.reshape(chosen, [BLOCK_I, NB, 2, HALF])
-                    * lane_bit[None, None, None, :]
+                words = tl.sum(
+                    tl.reshape(chosen, [BLOCK_I, NB, WORDS, WORD_BITS])
+                    * lane_bit[None, None, None, :],
+                    3,
                 )
-                halves = tl.sum(halves, 3)
-                lo, hi = tl.split(halves)
-                tl.store(bits_ptr + tile_off * 2, lo, mask=tile_ok)
-                tl.store(bits_ptr + tile_off * 2 + 1, hi, mask=tile_ok)
+                word_idx = tl.arange(0, WORDS)[None, None, :]
+                tl.store(
+                    bits_ptr + tile_off[:, :, None] * WORDS + word_idx,
+                    words,
+                    mask=tile_ok[:, :, None],
+                )
         elif PASS == 1:
             tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
             tl.store(
@@ -454,8 +467,8 @@ def _sol3_token_kernel(
     if PASS == 0:
         base = stats_ptr + (items * num_spans + span) * 3
         tl.store(base, cnt, mask=row_ok)
-        tl.store(base + 1, s1, mask=row_ok)
-        tl.store(base + 2, s2, mask=row_ok)
+        tl.store(base + 1, tl.sum(s1, 1), mask=row_ok)
+        tl.store(base + 2, tl.sum(s2, 1), mask=row_ok)
 
 
 @triton.jit(repr=_sol3_cut_kernel_repr)
@@ -558,7 +571,8 @@ def _sol3_finalize_kernel(
     num_kv_blocks.
     """
     item = tl.program_id(0).to(tl.int64)
-    HALF: tl.constexpr = BLOCK_N // 2
+    WORDS: tl.constexpr = max(2, BLOCK_N // 32)
+    WORD_BITS: tl.constexpr = BLOCK_N // WORDS
     selected = tl.load(token_count_ptr + item)
     over = selected != tl.load(total_ptr + item)
     running = tl.load(start_ptr + item)
@@ -585,11 +599,11 @@ def _sol3_finalize_kernel(
             tl.store(mixed_ptr + off, mixed & ~full, mask=ok)
         n = tl.sum(cnt)
         if n > 0:
-            word = (off[:, None]) * 2 + lane[None, :] // HALF
+            word = off[:, None] * WORDS + lane[None, :] // WORD_BITS
             bits = tl.load(
                 bits_ptr + word, mask=ok[:, None] & (cnt > 0)[:, None], other=0
             )
-            hit = (bits >> (lane[None, :] % HALF)) & 1
+            hit = (bits >> (lane[None, :] % WORD_BITS)) & 1
             first = running + tl.cumsum(cnt, 0) - cnt
             slot = first[:, None] + tl.cumsum(hit, 1) - 1
             tl.store(

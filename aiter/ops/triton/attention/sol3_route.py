@@ -33,13 +33,13 @@ from aiter.ops.triton.utils.tuned_config_utils import get_tuned_kernel_config
 
 __all__ = ["SOL3_TS_KV", "SOL3_TS_QO", "sol3_prepare"]
 
-# The geometry of the only Sol^3 row. Routing keeps one 64-bit key mask per block, which bounds
-# BLOCK_N at 64.
+# The geometry of the BF16 Sol^3 row. The MXFP6 row pools 128-key blocks.
 SOL3_TS_QO = 256
 SOL3_TS_KV = 64
 
 _LOG2E = 1.4426950408889634
-# The kernel streams the remaining counts in whole pooled tiles of SOL3_TS_KV blocks.
+# The kernel streams the remaining counts in whole pooled tiles of BLOCK_N blocks; smaller test
+# blocks keep a 64-column row.
 _REMAINING_ROW_QUANTUM = 64
 _TOKEN_FALLBACK = triton.Config(
     {"BLOCK_I": 32, "BLOCK_T": 128, "CHUNKS": 8}, num_warps=4
@@ -171,8 +171,8 @@ def sol3_prepare(
         raise ValueError("nheads_q must be a multiple of nheads_kv")
     if head_dim & (head_dim - 1):
         raise ValueError(f"sol3_prepare needs a power-of-two head dim, got {head_dim}")
-    if BLOCK_N not in (16, 32, 64):
-        raise ValueError(f"BLOCK_N must be 16, 32 or 64, got {BLOCK_N}")
+    if BLOCK_N not in (16, 32, 64, 128):
+        raise ValueError(f"BLOCK_N must be 16, 32, 64 or 128, got {BLOCK_N}")
     if k.stride(3) != 1:
         raise ValueError("k must have a contiguous last dimension")
 
@@ -299,6 +299,10 @@ def sol3_prepare(
     classify(SOL3_CLASSIFY_DECIDE)
 
     block_i, block_t, chunks, num_warps = _token_tile()
+    if block_t < BLOCK_N:
+        # A tile tuned for smaller blocks covers the same keys a span in fewer, wider steps.
+        chunks = max(1, chunks * block_t // BLOCK_N)
+        block_t = BLOCK_N
     if block_t % BLOCK_N:
         raise ValueError(
             f"token tile {block_t} is not a whole number of {BLOCK_N}-key blocks"
@@ -306,7 +310,9 @@ def sol3_prepare(
     num_spans = triton.cdiv(seqlen_k, block_t * chunks)
     stats = torch.empty((num_items, num_spans, 3), dtype=torch.float32, device=dev)
     counts = torch.empty((num_items, num_kv_blocks), dtype=torch.int32, device=dev)
-    bits = torch.empty((num_items, num_kv_blocks, 2), dtype=torch.int32, device=dev)
+    bits = torch.empty(
+        (num_items, num_kv_blocks, max(2, BLOCK_N // 32)), dtype=torch.int32, device=dev
+    )
     cut = torch.empty(num_items, dtype=torch.float32, device=dev)
     token_ids = torch.empty(token_capacity, dtype=torch.int32, device=dev)
     token_groups = triton.cdiv(rows, block_i)
@@ -365,9 +371,8 @@ def sol3_prepare(
         BLOCK_W=_SCAN_TILE,
     )
 
-    remaining_Ds = _REMAINING_ROW_QUANTUM * triton.cdiv(
-        num_kv_blocks, _REMAINING_ROW_QUANTUM
-    )
+    quantum = max(_REMAINING_ROW_QUANTUM, BLOCK_N)
+    remaining_Ds = quantum * triton.cdiv(num_kv_blocks, quantum)
     block_remaining = torch.empty(
         (num_items, remaining_Ds), dtype=torch.uint8, device=dev
     )
