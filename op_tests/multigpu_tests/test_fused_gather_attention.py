@@ -3,7 +3,7 @@
 
 """Eight ranks: FusedGatherAttention against SDPA over the all-gathered K/V.
 
-One row per (grid, sequence, padding). Each row runs back-to-back calls with fresh inputs, given
+One row per (grid, sequence, heads, padding). Each row runs back-to-back calls with fresh inputs, given
 as strided [H, SL, D] views of [1, SL, H, D] tensors. Odd calls write K into `next_k()` and take
 a token-major output. Each output is then checked against SDPA, and the call is timed.
 
@@ -106,6 +106,9 @@ def worker(rank, world, case, calls, iters, results):
             lambda: FusedGatherAttention(heads, seq_local, node_size=world - 1),
             "do not split",
         )
+        _expect_value_error(
+            lambda: FusedGatherAttention(heads, seq_local, node_size=1), "at least 2"
+        )
         op = FusedGatherAttention(heads, seq_local, node_size=node_size)
         if valid is not None:
             _expect_value_error(
@@ -192,6 +195,12 @@ def main():
     parser.add_argument("--seq", type=int, default=16384, help="tokens over all ranks")
     parser.add_argument("--heads", type=int, default=40)
     parser.add_argument(
+        "--odd-heads",
+        type=int,
+        default=10,
+        help="heads for the extra row with a head count that 8 queues do not divide (0: none)",
+    )
+    parser.add_argument(
         "--node-size",
         type=int,
         nargs="+",
@@ -221,6 +230,10 @@ def main():
     cases = [(args.seq, args.heads, n, 0) for n in args.node_size]
     if args.pad:
         cases.append((args.seq, args.heads, args.node_size[-1], args.pad))
+    if args.odd_heads:
+        cases.append(
+            (args.seq, args.odd_heads, args.node_size[1 % len(args.node_size)], 0)
+        )
     results = get_context("spawn").SimpleQueue()
     rows = []
     for index, case in enumerate(cases):

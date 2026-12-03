@@ -6,8 +6,11 @@ counters, over MORI SDMA (one host) or RDMA (GDA, across hosts).
 
 Every put bumps the receiver's counter for (sender, queue). Queue q carries heads q, q + NQ, ...
 in order, a fixed number of puts per head, so a consumer knows from the counter which heads have
-landed. The kernels for those consumers are the ARRIVAL_WAIT MHA v4 code objects and lse_merge
-with a wait. The host classes are in aiter/ops/flydsl/arrival_comm.py.
+landed. When NQ does not divide the head count, a queue without a head in the last round puts
+the same number of PAD_BYTES copies to the receiver's pad region instead, so that every counter
+advances by the same amount per call. The kernels for those consumers are the ARRIVAL_WAIT MHA
+v4 code objects and lse_merge with a wait. The host classes are in
+aiter/ops/flydsl/arrival_comm.py.
 """
 
 import functools
@@ -18,13 +21,20 @@ from pathlib import Path
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.extern_link import link_extern
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.extern import ffi
 from flydsl.expr.typing import T
 
 from aiter.jit.core import get_user_jit_dir
 
 _SHIM = Path(__file__).with_name("arrival_shim.cpp")
+# The size of a padding put, and the least size of the pad region that it writes.
+PAD_BYTES = 16
+
+
+def rounds(H, NQ):
+    """Heads per queue, counting the padding round."""
+    return -(-H // NQ)
 
 
 def _gptr(ty, addr, align):
@@ -104,7 +114,8 @@ def _sdma_put():
 def build_kv_put_kernel(R, NQ, H, SL, D, esize):
     """K/V all-gather put. One lane per (peer, queue): queue q posts this rank's chunk of heads
     q, q + NQ, ..., K then V for each, into slot `rank + (rank < peer)` of the peer's
-    [H, R * SL, D] K and V buffers. launch(dc, pbases, my_base, off_k, off_v, rank)."""
+    [H, R * SL, D] K and V buffers. launch(dc, pbases, my_base, off_k, off_v, off_pad, rank).
+    """
     put = _sdma_put()
     head_bytes = R * SL * D * esize
     chunk_bytes = SL * D * esize
@@ -119,6 +130,7 @@ def build_kv_put_kernel(R, NQ, H, SL, D, esize):
         my_base: fx.Int64,
         off_k: fx.Int64,
         off_v: fx.Int64,
+        off_pad: fx.Int64,
         rank: fx.Int32,
     ):
         lane = fx.Int32(gpu.thread_id("x"))
@@ -133,26 +145,37 @@ def build_kv_put_kernel(R, NQ, H, SL, D, esize):
                     dtype=fx.Int64,
                 )
             )
-            for i in range_constexpr(H // NQ):
-                h = q + fx.Int32(i * NQ)
+
+            def put_head(h):
                 src_off = fx.Int64(h) * fx.Int64(head_bytes)
                 dst_off = src_off + fx.Int64(slot) * fx.Int64(chunk_bytes)
-                put(
-                    dc,
-                    peer,
-                    pb + off_k + dst_off,
-                    my_base + off_k + src_off,
-                    fx.Int64(chunk_bytes),
-                    q,
-                )
-                put(
-                    dc,
-                    peer,
-                    pb + off_v + dst_off,
-                    my_base + off_v + src_off,
-                    fx.Int64(chunk_bytes),
-                    q,
-                )
+                for off in (off_k, off_v):
+                    put(
+                        dc,
+                        peer,
+                        pb + off + dst_off,
+                        my_base + off + src_off,
+                        fx.Int64(chunk_bytes),
+                        q,
+                    )
+
+            for i in range_constexpr(rounds(H, NQ)):
+                h = q + fx.Int32(i * NQ)
+                if const_expr((i + 1) * NQ <= H):
+                    put_head(h)
+                else:
+                    if h < fx.Int32(H):
+                        put_head(h)
+                    if h >= fx.Int32(H):
+                        for _ in range_constexpr(2):
+                            put(
+                                dc,
+                                peer,
+                                pb + off_pad,
+                                my_base + off_pad,
+                                fx.Int64(PAD_BYTES),
+                                q,
+                            )
 
     @flyc.jit
     def launch(
@@ -161,10 +184,11 @@ def build_kv_put_kernel(R, NQ, H, SL, D, esize):
         my_base: fx.Int64,
         off_k: fx.Int64,
         off_v: fx.Int64,
+        off_pad: fx.Int64,
         rank: fx.Int32,
         stream: fx.Stream,
     ):
-        put_kernel(dc, pbases, my_base, off_k, off_v, rank).launch(
+        put_kernel(dc, pbases, my_base, off_k, off_v, off_pad, rank).launch(
             grid=(1, 1, 1), block=(64, 1, 1), stream=stream
         )
 
@@ -180,13 +204,33 @@ def _peer_indices(rank, pi, R):
     return peer, slot, idx
 
 
-def build_sdma_head_put_kernel(R, NQ, H, pieces, name):
+def _piece_offsets(piece, h, idx, slot):
+    """(source, destination) offsets of one piece of head h; see build_sdma_head_put_kernel."""
+    src_off, src_head, src_peer, dst_off, dst_head, dst_slot, _ = piece
+    src = (
+        fx.Int64(src_off) + h * fx.Int64(src_head) + fx.Int64(idx) * fx.Int64(src_peer)
+    )
+    dst = (
+        fx.Int64(dst_off) + h * fx.Int64(dst_head) + fx.Int64(slot) * fx.Int64(dst_slot)
+    )
+    return src, dst
+
+
+def _piece_or_pad(piece, h, H, idx, slot, pad_off):
+    """(source, destination, bytes) of one piece of head h (a Python int), or of a padding put
+    when h is past the last head."""
+    if h < H:
+        return (*_piece_offsets(piece, fx.Int64(h), idx, slot), piece[-1])
+    return fx.Int64(pad_off), fx.Int64(pad_off), PAD_BYTES
+
+
+def build_sdma_head_put_kernel(R, NQ, H, pieces, pad_off, name):
     """Head-major SDMA put to every peer. One lane per (peer, queue); queue q posts, for heads
     q, q + NQ, ... in order, every piece (src_off, src_head, src_peer, dst_off, dst_head,
     dst_slot, nbytes) of the head: from my_base + src_off + h * src_head + i * src_peer, where i
     indexes the peer among this rank's others, to the peer's base + dst_off + h * dst_head +
-    s * dst_slot, where s indexes this rank among the peer's others.
-    launch(dc, pbases, my_base, rank)."""
+    s * dst_slot, where s indexes this rank among the peer's others. pad_off: the offset of the
+    pad region in every arena. launch(dc, pbases, my_base, rank)."""
     put = _sdma_put()
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
@@ -201,30 +245,29 @@ def build_sdma_head_put_kernel(R, NQ, H, pieces, name):
                     dtype=fx.Int64,
                 )
             )
-            for i in range_constexpr(H // NQ):
-                h = fx.Int64(q + fx.Int32(i * NQ))
-                for (
-                    src_off,
-                    src_head,
-                    src_peer,
-                    dst_off,
-                    dst_head,
-                    dst_slot,
-                    nbytes,
-                ) in pieces:
-                    src = (
-                        my_base
-                        + fx.Int64(src_off)
-                        + h * fx.Int64(src_head)
-                        + fx.Int64(idx) * fx.Int64(src_peer)
-                    )
-                    dst = (
-                        pb
-                        + fx.Int64(dst_off)
-                        + h * fx.Int64(dst_head)
-                        + fx.Int64(slot) * fx.Int64(dst_slot)
-                    )
-                    put(dc, peer, dst, src, fx.Int64(nbytes), q)
+
+            def put_head(h):
+                for piece in pieces:
+                    src, dst = _piece_offsets(piece, h, idx, slot)
+                    put(dc, peer, pb + dst, my_base + src, fx.Int64(piece[-1]), q)
+
+            for i in range_constexpr(rounds(H, NQ)):
+                h = q + fx.Int32(i * NQ)
+                if const_expr((i + 1) * NQ <= H):
+                    put_head(fx.Int64(h))
+                else:
+                    if h < fx.Int32(H):
+                        put_head(fx.Int64(h))
+                    if h >= fx.Int32(H):
+                        for _ in range_constexpr(len(pieces)):
+                            put(
+                                dc,
+                                peer,
+                                pb + fx.Int64(pad_off),
+                                my_base + fx.Int64(pad_off),
+                                fx.Int64(PAD_BYTES),
+                                q,
+                            )
 
     @flyc.jit
     def launch(
@@ -241,7 +284,7 @@ def build_sdma_head_put_kernel(R, NQ, H, pieces, name):
     return launch
 
 
-def build_gda_head_put_kernel(R, NQ, H, pieces, name):
+def build_gda_head_put_kernel(R, NQ, H, pieces, pad_off, name):
     """build_sdma_head_put_kernel over RDMA, with offsets relative to one MORI window: one
     wavefront per (peer, queue), lane 0 only, because MORI merges the puts of a warp's lanes to
     one peer into one signal. Queue q uses QP context q and bumps the peer's signal
@@ -260,26 +303,11 @@ def build_gda_head_put_kernel(R, NQ, H, pieces, name):
             for qc in range_constexpr(NQ):
                 if q == fx.Int32(qc):
                     gda = cco.DevComm(dc).gda(qc)
-                    for i in range_constexpr(H // NQ):
-                        h = fx.Int64(qc + i * NQ)
-                        for (
-                            src_off,
-                            src_head,
-                            src_peer,
-                            dst_off,
-                            dst_head,
-                            dst_slot,
-                            nbytes,
-                        ) in pieces:
-                            src = (
-                                fx.Int64(src_off)
-                                + h * fx.Int64(src_head)
-                                + fx.Int64(idx) * fx.Int64(src_peer)
-                            )
-                            dst = (
-                                fx.Int64(dst_off)
-                                + h * fx.Int64(dst_head)
-                                + fx.Int64(slot) * fx.Int64(dst_slot)
+                    for i in range_constexpr(rounds(H, NQ)):
+                        h = qc + i * NQ
+                        for piece in pieces:
+                            src, dst, nbytes = _piece_or_pad(
+                                piece, h, H, idx, slot, pad_off
                             )
                             gda.put(
                                 peer,

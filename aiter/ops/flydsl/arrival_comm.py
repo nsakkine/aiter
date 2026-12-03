@@ -9,10 +9,11 @@ K and V, [H, R * SL, D] each, optionally double-buffered. Slot 0 holds the rank'
 slots 1..R-1 the other ranks' chunks in rank order (``slot_rank``), so the last rank's chunk,
 which carries any trailing sequence padding, ends the remote segment on every other rank.
 ``put`` sends this rank's chunk to every peer, K then V for each head, on queue h % NQ. Head h
-from peer p has landed once ``counter[p][h % NQ] >= base + 2 * (h // NQ + 1)``.
+from peer p has landed once ``counter[p][h % NQ] >= base + 2 * (h // NQ + 1)``. Any head count
+works: queues without a head in the last round put padding instead (see arrival_put.py).
 
 ``SdmaExchange`` and ``RdmaExchange``: the Q / partial-output exchange between the R ranks of a
-grid column, over SDMA (one host) or RDMA (MORI GDA, across hosts). ``put_q`` sends this rank's
+Q group (the ranks with the same index in each node of the grid), over SDMA (one host) or RDMA (MORI GDA, across hosts). ``put_q`` sends this rank's
 Q chunk to every peer as two puts per head, so the same arrival rule holds; ``put_o`` returns
 the partial O and LSE of each visiting Q, one put each per head.
 
@@ -30,11 +31,13 @@ import torch.distributed as dist
 from aiter.ops.communication import SdmaComm, _mori_env
 
 from .kernels.comm.arrival_put import (
+    PAD_BYTES,
     build_gda_head_put_kernel,
     build_gda_slots_kernel,
     build_kv_put_kernel,
     build_sdma_head_put_kernel,
     build_sdma_slots_kernel,
+    rounds,
 )
 from .kernels.tensor_shim import _run_compiled
 
@@ -89,7 +92,7 @@ class SdmaGather(_ArrivalPeers):
     """K/V all-gather over SDMA between the ranks of `group` (one host).
 
     heads, local_seq, head_dim: the per-rank K/V chunk [heads, local_seq, head_dim].
-    num_queues: SDMA queues per peer; heads must be a multiple of it.
+    num_queues: SDMA queues per peer.
     buffers: receive buffers (2 for double buffering; ``flip`` moves to the next).
     """
 
@@ -107,9 +110,9 @@ class SdmaGather(_ArrivalPeers):
         self.rank = dist.get_rank(group)
         self.H, self.SL, self.D, self.NQ = heads, local_seq, head_dim, num_queues
         self.S = self.R * local_seq
-        if heads % num_queues or (self.R - 1) * num_queues > 64:
+        if (self.R - 1) * num_queues > 64:
             raise ValueError(
-                f"{heads} heads on {num_queues} queues to {self.R - 1} peers is not supported"
+                f"{num_queues} queues to {self.R - 1} peers is not supported"
             )
         self.group = group
         self.dtype = dtype
@@ -119,6 +122,7 @@ class SdmaGather(_ArrivalPeers):
         for b in range(buffers):
             sd.reserve(f"k{b}", nbytes)
             sd.reserve(f"v{b}", nbytes)
+        sd.reserve("pad", PAD_BYTES)
         sd.commit()
         self.dev = sd.device
         self.buffers, self.cur = buffers, 0
@@ -129,7 +133,7 @@ class SdmaGather(_ArrivalPeers):
             sd.view(f"v{b}", (heads, self.S, head_dim), dtype) for b in range(buffers)
         ]
         self.dc = int(sd.dev_comm.ptr)
-        self.puts_per_queue = 2 * heads // num_queues
+        self.puts_per_queue = 2 * rounds(heads, num_queues)
         self._init_counters(build_sdma_slots_kernel)
 
         self._put = build_kv_put_kernel(
@@ -142,6 +146,7 @@ class SdmaGather(_ArrivalPeers):
                 int(sd.base),
                 int(sd.offset(f"k{b}")),
                 int(sd.offset(f"v{b}")),
+                int(sd.offset("pad")),
                 self.rank,
             )
             for b in range(buffers)
@@ -188,7 +193,7 @@ class SdmaGather(_ArrivalPeers):
 
 
 class _Exchange(_ArrivalPeers):
-    """Q / partial-output exchange between the R ranks of a grid column. Arena (single
+    """Q / partial-output exchange between the R ranks of a Q group. Arena (single
     buffered; the caller orders reuse):
     q_send [H, SL, D]: this rank's Q, head-major, for put_q.
     q_recv [H, (R-1)*SL, D]: the other ranks' Q chunks; slot s is the s-th other rank.
@@ -205,10 +210,8 @@ class _Exchange(_ArrivalPeers):
         self.rank = dist.get_rank(group)
         self.H, self.SL, self.D, self.NQ = heads, local_seq, head_dim, num_queues
         n = self.R - 1
-        if heads % num_queues or n * num_queues > 64:
-            raise ValueError(
-                f"{heads} heads on {num_queues} queues to {n} peers is not supported"
-            )
+        if n * num_queues > 64:
+            raise ValueError(f"{num_queues} queues to {n} peers is not supported")
         self.group = group
         H, SL, D = heads, local_seq, head_dim
         bf, f32 = torch.bfloat16, torch.float32
@@ -219,6 +222,7 @@ class _Exchange(_ArrivalPeers):
             "send_lse": ((H, n * SL), f32),
             "all_o": ((2 + n, H, SL, D), bf),
             "all_lse": ((2 + n, H, SL), f32),
+            "pad": ((PAD_BYTES,), torch.uint8),
         }
         off = self._alloc(shapes)
         row, lrow = SL * D * 2, SL * 4
@@ -255,9 +259,13 @@ class _Exchange(_ArrivalPeers):
                 lrow,
             ),
         ]
-        self.puts_per_queue = 2 * heads // num_queues
-        self._put_q = self._build_put(q_pieces, f"q_r{self.R}_h{H}_s{SL}_d{D}")
-        self._put_o = self._build_put(o_pieces, f"o_r{self.R}_h{H}_s{SL}_d{D}")
+        self.puts_per_queue = 2 * rounds(heads, num_queues)
+        self._put_q = self._build_put(
+            q_pieces, off["pad"], f"q_r{self.R}_h{H}_s{SL}_d{D}"
+        )
+        self._put_o = self._build_put(
+            o_pieces, off["pad"], f"o_r{self.R}_h{H}_s{SL}_d{D}"
+        )
         for launch in (self._put_q, self._put_o):
             _run_compiled(launch, *self._args, torch.cuda.current_stream())
         dist.barrier(group=group)
@@ -280,7 +288,7 @@ class _Exchange(_ArrivalPeers):
 
 
 class SdmaExchange(_Exchange):
-    """The column exchange over SDMA (every rank of the column on one host)."""
+    """The Q group's exchange over SDMA (every rank of the group on one host)."""
 
     def _alloc(self, shapes):
         sd = self.sd = SdmaComm(group=self.group, num_queues=self.NQ)
@@ -295,9 +303,9 @@ class SdmaExchange(_Exchange):
         self._args = (self.dc, int(sd.bases.data_ptr()), int(sd.base), self.rank)
         return {name: sd.offset(name) for name in shapes}
 
-    def _build_put(self, pieces, name):
+    def _build_put(self, pieces, pad_off, name):
         return build_sdma_head_put_kernel(
-            self.R, self.NQ, self.H, pieces, f"arrival_sdma_{name}"
+            self.R, self.NQ, self.H, pieces, pad_off, f"arrival_sdma_{name}"
         )
 
     def close(self):
@@ -327,7 +335,7 @@ def gda_connection(group, connection=None):
 
 
 class RdmaExchange(_Exchange):
-    """The column exchange over RDMA (MORI GDA): the arena is one MORI window, registered with
+    """The Q group's exchange over RDMA (MORI GDA): the arena is one MORI window, registered with
     the NIC, and each put is an RDMA write plus a remote signal increment. `connection` as in
     gda_connection."""
 
@@ -402,9 +410,9 @@ class RdmaExchange(_Exchange):
         dist.barrier(group=self.group)
         return offsets
 
-    def _build_put(self, pieces, name):
+    def _build_put(self, pieces, pad_off, name):
         return build_gda_head_put_kernel(
-            self.R, self.NQ, self.H, pieces, f"arrival_rdma_{name}"
+            self.R, self.NQ, self.H, pieces, pad_off, f"arrival_rdma_{name}"
         )
 
     def close(self):

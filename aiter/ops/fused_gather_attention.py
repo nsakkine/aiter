@@ -4,22 +4,26 @@
 """Sequence-parallel attention with the K/V all-gather fused into MHA v4, on a 2D grid of nodes
 (Attention2D).
 
-The ranks of the group form M nodes of `node_size` consecutive ranks (default: one node of all
-ranks). Within a node, each call writes the local K/V chunk into slot 0 of an SDMA receive
+The ranks of the group form an M x node_size grid. A node is a K/V group: `node_size`
+consecutive ranks on one host (default: the ranks of each host) that all-gather K/V. A Q group
+is the M ranks with the same index in each node, which exchange Q chunks and partial outputs.
+Each rank thus attends M Q chunks to node_size K/V chunks, 1/(M * node_size) of the scores, and
+sends (node_size - 1) K/V chunks and 2 (M - 1) Q-sized chunks, so communication shrinks with
+the square root of the ranks on a square grid. Within a node, each call writes the local K/V chunk into slot 0 of an SDMA receive
 buffer and puts it to every node peer. It attends to the own chunk with the stock MHA v4 kernel
 and to the remote chunks with its ARRIVAL_WAIT build, whose workgroups wait for their head's
 chunks to land, and merges the partial results by LSE.
 
-With M > 1 nodes, rank g of each node also sends its Q chunk to rank g of every other node (its
-grid column), attends the visiting Q chunks to its own node's K/V and sends each partial O and
-LSE back, so K/V never leaves a node. The column puts are SDMA when the column is on one host
-and RDMA (MORI GDA) when it spans hosts. The visiting Q's launch waits per head for its Q, and
+With M > 1 nodes, each rank also sends its Q chunk to the other ranks of its Q group, attends
+the visiting Q chunks to its own node's K/V and sends each partial O and LSE back, so K/V never
+leaves a node. The Q group's puts are SDMA when the group is on one host and RDMA (MORI GDA)
+when it spans hosts. The visiting Q's launch waits per head for its Q, and
 the final merge waits for the returning partials.
 
 Calls alternate between two K/V receive buffers, which makes a barrier unnecessary: a peer puts
 into this rank's buffer b again only at call n+2, after its call n+1 attention, which needed
 this rank's call n+1 put, which starts after this rank's call n attention has read buffer b.
-The column buffers need one copy: a peer's call n+1 Q lands after its call n merge, which
+The Q group's buffers need one copy: a peer's call n+1 Q lands after its call n merge, which
 needed this rank's call n partial, sent after the visiting Q was read; its call n+1 partial
 lands after its visiting launches, which needed this rank's call n+1 Q, sent after this rank's
 call n merge.
@@ -325,7 +329,7 @@ class _AsmFmha:
 
 
 def _grid_groups(group, node_size):
-    """(node group, column group, node index, index in node) of `group` split into nodes of
+    """(node group, Q group, node index, index in node) of `group` split into nodes of
     `node_size` consecutive ranks; each rank creates only the two groups it is in."""
     ranks = (
         dist.get_process_group_ranks(group)
@@ -337,8 +341,8 @@ def _grid_groups(group, node_size):
     node_g = dist.new_group(
         ranks[node * node_size : (node + 1) * node_size], use_local_synchronization=True
     )
-    col_g = dist.new_group(ranks[local::node_size], use_local_synchronization=True)
-    return node_g, col_g, node, local
+    q_g = dist.new_group(ranks[local::node_size], use_local_synchronization=True)
+    return node_g, q_g, node, local
 
 
 def _hosts(group):
@@ -347,21 +351,34 @@ def _hosts(group):
     return hosts
 
 
+def _ranks_per_host(group):
+    """The number of ranks of `group` on each host; they must be equal, consecutive blocks."""
+    hosts = _hosts(group)
+    size = hosts.count(hosts[0])
+    if (
+        any(hosts[i] != hosts[i - i % size] for i in range(len(hosts)))
+        or len(hosts) % size
+    ):
+        raise ValueError(
+            "the group's ranks do not form equal consecutive blocks per host; pass node_size"
+        )
+    return size
+
+
 class FusedGatherAttention:
     """
     Sequence-parallel attention over the ranks of `group`, with the K/V all-gather fused into
     MHA v4. Each rank holds one chunk of `local_seq` tokens of Q, K and V; a call attends its
     Q chunk to the K/V chunks of all ranks. Construction and calls are collective.
 
-    heads, local_seq, head_dim: the per-rank chunk [heads, local_seq, head_dim]. heads must be
-        a multiple of num_queues.
+    heads, local_seq, head_dim: the per-rank chunk [heads, local_seq, head_dim].
     group: the process group (default: the world).
     num_queues: puts in flight per peer. The ARRIVAL_WAIT build fixes it (8 on gfx950).
-    node_size: ranks per node of the 2D grid, consecutive in the group (default: all). A node
-        must be on one host.
-    cross_transport: "sdma" or "rdma" for the puts between nodes. Default:
-        AITER_FUSED_GATHER_CROSS, else SDMA when the column's ranks share a host and RDMA
-        otherwise.
+    node_size: the K/V group size: ranks per node of the grid, consecutive in the group and on
+        one host, at least 2 (default: the group's ranks per host). A smaller node emulates
+        more hosts.
+    cross_transport: "sdma" or "rdma" for the Q group's puts between nodes. Default:
+        AITER_FUSED_GATHER_CROSS, else SDMA when the Q group shares a host and RDMA otherwise.
 
     Limits: gfx950, bf16, head_dim 128, no causal mask. The SDMA puts need MORI_ENABLE_SDMA=1
     and HSA_ENABLE_IPC_MODE_LEGACY=1; RDMA needs RDMA NICs.
@@ -386,19 +403,23 @@ class FusedGatherAttention:
                 f"the ARRIVAL_WAIT build waits on {nq} queues, not {num_queues}"
             )
         world = dist.get_world_size(group)
-        node_size = node_size or world
+        node_size = node_size or _ranks_per_host(group)
+        if node_size < 2:
+            raise ValueError(
+                f"node_size {node_size}: a node all-gathers K/V over SDMA and needs at least 2 ranks"
+            )
         if world % node_size:
             raise ValueError(f"{world} ranks do not split into nodes of {node_size}")
         self.M = world // node_size
         self.world = world
         kv_group = group
         if self.M > 1:
-            kv_group, col_group, self.node, local = _grid_groups(group, node_size)
+            kv_group, q_group, self.node, local = _grid_groups(group, node_size)
             if len(set(_hosts(kv_group))) != 1:
                 raise ValueError(f"a node of {node_size} ranks spans hosts")
             cross = cross_transport or os.environ.get("AITER_FUSED_GATHER_CROSS")
             if not cross:
-                cross = "sdma" if len(set(_hosts(col_group))) == 1 else "rdma"
+                cross = "sdma" if len(set(_hosts(q_group))) == 1 else "rdma"
             if cross not in ("sdma", "rdma"):
                 raise ValueError(f"cross_transport must be sdma or rdma, got {cross}")
             self.cross = cross
@@ -438,7 +459,7 @@ class FusedGatherAttention:
                     local_seq,
                     head_dim=head_dim,
                     num_queues=num_queues,
-                    group=col_group,
+                    group=q_group,
                 )
             dist.barrier(group=group)
         ex, n_rem = self.ex, self.M - 1
