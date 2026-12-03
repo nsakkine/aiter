@@ -10,6 +10,7 @@ landed. The kernels for those consumers are the ARRIVAL_WAIT MHA v4 code objects
 with a wait. The host classes are in aiter/ops/flydsl/arrival_comm.py.
 """
 
+import functools
 import os
 import zlib
 from pathlib import Path
@@ -32,9 +33,22 @@ def _gptr(ty, addr, align):
     )
 
 
+def _mori_headers_crc(include_dirs):
+    """CRC of the MORI headers that the shim can include, so that a MORI upgrade rebuilds it."""
+    crc = 0
+    for root in include_dirs:
+        tree = Path(root) / "mori"
+        if tree.is_dir():
+            for header in sorted(p for p in tree.rglob("*.h*") if p.is_file()):
+                crc = zlib.crc32(header.read_bytes(), crc)
+    return crc
+
+
+@functools.cache
 def shim_bitcode():
     """arrival_shim.cpp as bitcode, built with MORI's JIT flags for this host's NIC and cached
-    in the aiter JIT directory. One rank builds; the others wait for it."""
+    in the aiter JIT directory, keyed on the source, the NIC defines and the MORI headers. One
+    rank builds; the others wait for it."""
     from aiter.ops.communication import _mori_env
 
     with _mori_env():
@@ -49,8 +63,12 @@ def shim_bitcode():
 
     out_dir = Path(get_user_jit_dir()) / "build" / "arrival_shim"
     out_dir.mkdir(parents=True, exist_ok=True)
-    # The GDA put is built for the NIC provider of this host.
-    key = zlib.crc32(_SHIM.read_bytes() + " ".join(_nic_defines()).encode())
+    include_dirs = _collect_include_dirs(get_mori_source_root())
+    # The ccoDevComm layout that the signal lookups read depends on the NIC provider.
+    key = zlib.crc32(
+        _SHIM.read_bytes() + " ".join(_nic_defines()).encode(),
+        _mori_headers_crc(include_dirs),
+    )
     out = out_dir / f"arrival_shim_{key:08x}.bc"
     if out.is_file():
         return str(out)
@@ -62,7 +80,7 @@ def shim_bitcode():
         _hipcc_device_bc(
             cfg,
             _SHIM,
-            _collect_include_dirs(get_mori_source_root()),
+            include_dirs,
             raw,
             cov=6,
             extra_defines=["-DBUILD_CCO_SDMA=1"],
@@ -228,23 +246,7 @@ def build_gda_head_put_kernel(R, NQ, H, pieces, name):
     wavefront per (peer, queue), lane 0 only, because MORI merges the puts of a warp's lanes to
     one peer into one signal. Queue q uses QP context q and bumps the peer's signal
     rank * NQ + q for each piece. launch(dc, win, rank)."""
-    put = link_extern(
-        ffi(
-            "ring_gda_put_inc",
-            [
-                "uint64",
-                "int32",
-                "int32",
-                "uint64",
-                "uint64",
-                "uint64",
-                "uint64",
-                "int32",
-            ],
-            "int32",
-        ),
-        bitcode_path=shim_bitcode(),
-    )
+    import mori.cco.device.flydsl as cco
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def put_kernel(dc: fx.Int64, win: fx.Int64, rank: fx.Int32):
@@ -254,28 +256,43 @@ def build_gda_head_put_kernel(R, NQ, H, pieces, name):
             q = b % fx.Int32(NQ)
             peer, slot, idx = _peer_indices(rank, b // fx.Int32(NQ), R)
             sid = rank * fx.Int32(NQ) + q
-            for i in range_constexpr(H // NQ):
-                h = fx.Int64(q + fx.Int32(i * NQ))
-                for (
-                    src_off,
-                    src_head,
-                    src_peer,
-                    dst_off,
-                    dst_head,
-                    dst_slot,
-                    nbytes,
-                ) in pieces:
-                    src = (
-                        fx.Int64(src_off)
-                        + h * fx.Int64(src_head)
-                        + fx.Int64(idx) * fx.Int64(src_peer)
-                    )
-                    dst = (
-                        fx.Int64(dst_off)
-                        + h * fx.Int64(dst_head)
-                        + fx.Int64(slot) * fx.Int64(dst_slot)
-                    )
-                    put(dc, q, peer, win, dst, src, fx.Int64(nbytes), sid)
+            # The GDA handle takes its QP context at compile time.
+            for qc in range_constexpr(NQ):
+                if q == fx.Int32(qc):
+                    gda = cco.DevComm(dc).gda(qc)
+                    for i in range_constexpr(H // NQ):
+                        h = fx.Int64(qc + i * NQ)
+                        for (
+                            src_off,
+                            src_head,
+                            src_peer,
+                            dst_off,
+                            dst_head,
+                            dst_slot,
+                            nbytes,
+                        ) in pieces:
+                            src = (
+                                fx.Int64(src_off)
+                                + h * fx.Int64(src_head)
+                                + fx.Int64(idx) * fx.Int64(src_peer)
+                            )
+                            dst = (
+                                fx.Int64(dst_off)
+                                + h * fx.Int64(dst_head)
+                                + fx.Int64(slot) * fx.Int64(dst_slot)
+                            )
+                            gda.put(
+                                peer,
+                                win,
+                                dst,
+                                win,
+                                src,
+                                fx.Int64(nbytes),
+                                signal_op=cco.SignalOp.INC,
+                                signal_id=sid,
+                                coop=cco.CoopScope.THREAD,
+                                thread_mode=cco.ThreadMode.INDEPENDENT,
+                            )
 
     @flyc.jit
     def launch(dc: fx.Int64, win: fx.Int64, rank: fx.Int32, stream: fx.Stream):
