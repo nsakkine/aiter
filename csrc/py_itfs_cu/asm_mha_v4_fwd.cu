@@ -278,6 +278,25 @@ static_assert(offsetof(FmhaV4SolKernarg, ptr_mean_v_scale) == 0x3A0);
 static_assert(offsetof(FmhaV4SolKernarg, s_mean_k_scale_Seqs) == 0x3B0);
 static_assert(offsetof(FmhaV4SolKernarg, s_mean_v_scale_Seqs) == 0x3E0);
 
+// Sol^3 kernarg (mode 4): the Sol-Attn layout, then the token pass's lists, 1136 bytes. The
+// token pass computes each work item's individually selected keys exactly: int32 key ids at
+// token_ids[token_start[w]] on, token_count[w] of them. The 0x300 bitmap slot and its 0x380 row
+// stride carry the remaining-count table instead of a bitmap: uint8 rows holding, per block, the
+// keys not computed exactly, which weight that block's pooled column. A block on the LUT holds 0.
+// Sol^3 rows read neither KV ranges, the Jensen variance nor pooled scales, so those slots stay 0.
+struct __attribute__((packed)) FmhaV4Sol3Kernarg
+{
+    FmhaV4SolKernarg sol;
+    ConstPointerSlot ptr_token_ids;
+    ConstPointerSlot ptr_token_start;
+    ConstPointerSlot ptr_token_count;
+};
+
+static_assert(sizeof(FmhaV4Sol3Kernarg) == 1136, "MHA v4 Sol^3 kernarg ABI must remain 1136 bytes");
+static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_ids) == 0x440);
+static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_start) == 0x450);
+static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_count) == 0x460);
+
 void check_format_tensor(const at::Tensor& tensor, int64_t format, const char* name)
 {
     if(format == format_id(AttentionFormat::Bf16))
@@ -2192,6 +2211,212 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
         static_assert(sizeof(ScalarSlot) >= sizeof(shift_ptr));
         std::memcpy(&args.s_mean_v_scale_Bs, &shift_ptr, sizeof(shift_ptr));
     }
+
+    launch_row(arch,
+               cfg,
+               &args,
+               sizeof(args),
+               use_sorted ? lut_rows : q_tiles,
+               use_sorted ? 1 : shapes.nhead_q,
+               use_sorted ? 1 : shapes.batch);
+}
+
+void fmha_v4_fwd_sol3(const at::Tensor& q,
+                      const at::Tensor& k,
+                      const at::Tensor& v,
+                      const at::Tensor& q_descale,
+                      const at::Tensor& k_descale,
+                      const at::Tensor& v_descale,
+                      at::Tensor out,
+                      int64_t q_format,
+                      int64_t k_format,
+                      int64_t v_format,
+                      int64_t v_pack,
+                      int64_t q_scale_mode,
+                      int64_t k_scale_mode,
+                      int64_t v_scale_mode,
+                      double softmax_scale,
+                      const at::Tensor& kv_block_indices,
+                      const at::Tensor& lut_start,
+                      const at::Tensor& lut_count,
+                      const at::Tensor& mean_k,
+                      const at::Tensor& mean_v,
+                      const at::Tensor& block_remaining,
+                      const at::Tensor& token_ids,
+                      const at::Tensor& token_start,
+                      const at::Tensor& token_count,
+                      int64_t q_tile,
+                      int64_t kv_tile,
+                      std::optional<at::Tensor> lse,
+                      int64_t sorted_dispatch)
+{
+    const MhaV4Recipe recipe{q_format,
+                             k_format,
+                             v_format,
+                             v_pack,
+                             q_scale_mode,
+                             k_scale_mode,
+                             v_scale_mode};
+    const auto shapes = validate_packed_mha_v4(q,
+                                               k,
+                                               v,
+                                               q_descale,
+                                               k_descale,
+                                               v_descale,
+                                               out,
+                                               recipe);
+
+    const HipDeviceGuard device_guard{q.get_device()};
+
+    const auto arch = get_gpu_arch();
+    const auto& cfg = find_config(arch, recipe, /*mode=*/4, shapes.head_dim, q_tile, kv_tile);
+    TORCH_CHECK(k_scale_mode != scale_mode_id(AttentionScaleMode::E8M0Per1x32) &&
+                    v_scale_mode != scale_mode_id(AttentionScaleMode::E8M0Per1x32),
+                "Sol^3 MHA v4 has no pooled-scale slots; K and V must not be E8M0_PER_1X32");
+    TORCH_CHECK(cfg.ragged_kv != 0 || shapes.seqlen_k % cfg.ts_kv == 0,
+                "Sol^3 MHA v4 row ",
+                cfg.knl_name,
+                " requires key length padded to a multiple of ",
+                cfg.ts_kv);
+
+    const int64_t q_tiles  = (shapes.seqlen_q + cfg.ts_qo - 1) / cfg.ts_qo;
+    const int64_t kv_tiles = (shapes.seqlen_k + cfg.ts_kv - 1) / cfg.ts_kv;
+    const int64_t lut_rows = shapes.batch * shapes.nhead_q * q_tiles;
+    check_lut_capacity(cfg, kv_tiles, "Sol^3");
+    // The pooled pass reads one ts_kv-block tile of remaining counts per step, so rows hold whole
+    // tiles.
+    const int64_t remaining_ds = cfg.ts_kv * ((kv_tiles + cfg.ts_kv - 1) / cfg.ts_kv);
+
+    for(const auto* t : {&kv_block_indices, &lut_start, &lut_count, &token_ids, &token_start,
+                         &token_count})
+    {
+        TORCH_CHECK(t->is_cuda() && t->device() == q.device(),
+                    "Sol^3 LUT and token tensors must be on the same GPU as Q");
+        TORCH_CHECK(t->scalar_type() == at::ScalarType::Int && t->dim() == 1,
+                    "Sol^3 LUT and token tensors must be 1-D int32");
+    }
+    TORCH_CHECK(lut_start.numel() == lut_rows && lut_count.numel() == lut_rows &&
+                    token_start.numel() == lut_rows && token_count.numel() == lut_rows,
+                "lut_start, lut_count, token_start and token_count must have one entry per "
+                "(batch, head, query tile); expected ",
+                lut_rows);
+    TORCH_CHECK(kv_block_indices.numel() >= 1 && token_ids.numel() >= 1,
+                "kv_block_indices and token_ids must be non-empty; the kernel dereferences the "
+                "row base even for a row that selects nothing");
+
+    TORCH_CHECK(mean_k.is_cuda() && mean_v.is_cuda() && block_remaining.is_cuda() &&
+                    mean_k.device() == q.device() && mean_v.device() == q.device() &&
+                    block_remaining.device() == q.device(),
+                "Sol^3 pooled tensors and remaining counts must be on the same GPU as Q");
+    TORCH_CHECK(mean_k.scalar_type() == k.scalar_type() &&
+                    mean_v.scalar_type() == v.scalar_type(),
+                "mean_k and mean_v must have K's and V's dtypes");
+    TORCH_CHECK(mean_k.sizes() == torch::IntArrayRef({shapes.batch,
+                                                      kv_tiles,
+                                                      shapes.nhead_k,
+                                                      k.size(3)}) &&
+                    mean_v.sizes() == torch::IntArrayRef({shapes.batch,
+                                                          kv_tiles,
+                                                          shapes.nhead_k,
+                                                          v.size(3)}),
+                "mean_k and mean_v must have shape [batch, num_kv_blocks, key_heads, head_dim]");
+    TORCH_CHECK(mean_k.stride(3) == 1 && mean_v.stride(3) == 1,
+                "Sol^3 pooled tensors must have contiguous last dimensions");
+    TORCH_CHECK(block_remaining.scalar_type() == at::ScalarType::Byte &&
+                    block_remaining.dim() == 2 &&
+                    block_remaining.sizes() == torch::IntArrayRef({lut_rows, remaining_ds}) &&
+                    block_remaining.is_contiguous(),
+                "block_remaining must be a contiguous uint8 tensor of shape "
+                "[batch * query_heads * query_tiles, ts_kv * ceil(num_kv_blocks / ts_kv)]; "
+                "expected [",
+                lut_rows,
+                ", ",
+                remaining_ds,
+                "]");
+
+    TORCH_CHECK(sorted_dispatch >= -1 && sorted_dispatch <= 1,
+                "sorted_dispatch must be -1 (auto), 0 (raster) or 1 (sorted), got ",
+                sorted_dispatch);
+    TORCH_CHECK(sorted_dispatch != 1 || cfg.sorted != 0,
+                "Sol^3 MHA v4 kernel ",
+                cfg.knl_name,
+                " has no sorted dispatch; pass sorted_dispatch=0 or -1");
+    const bool packable = shapes.batch < 256 && shapes.nhead_q < 256 && q_tiles < 65536;
+    const bool use_sorted =
+        cfg.sorted != 0 && (sorted_dispatch == 1 || (sorted_dispatch == -1 && packable));
+
+    const auto kv_idx = kv_block_indices.contiguous();
+    const auto start  = lut_start.contiguous();
+    const auto count  = lut_count.contiguous();
+    const auto tokens = token_ids.contiguous();
+    const auto t_start = token_start.contiguous();
+    const auto t_count = token_count.contiguous();
+    if(lut_validation_enabled())
+    {
+        validate_lut_contents(kv_idx, start, count, lut_rows, kv_tiles);
+    }
+    at::Tensor work_table;
+    if(use_sorted)
+    {
+        // A row's work is its exact blocks plus its gathered keys, a KV tile's worth at a time.
+        const auto work = (count + at::floor_divide(t_count + (cfg.ts_kv - 1), cfg.ts_kv))
+                              .to(at::kInt)
+                              .contiguous();
+        const WorkOrder order = work_order(cfg.ts_qo);
+        const int64_t bucket  = (kv_tiles + kSolSortLevels - 1) / kSolSortLevels;
+        work_table            = build_sorted_work_table(work,
+                                             shapes.batch,
+                                             shapes.nhead_q,
+                                             q_tiles,
+                                             order,
+                                             bucket,
+                                             promote_count(order, kv_tiles));
+    }
+
+    const at::Tensor k_scale = launch_k_scale(cfg, k_descale);
+    FmhaV4Sol3Kernarg args{};
+    auto& sol = args.sol;
+    populate_dense_kernarg(sol.dense,
+                           q,
+                           k,
+                           v,
+                           q_descale,
+                           k_scale,
+                           v_descale,
+                           out,
+                           cfg,
+                           recipe,
+                           shapes.seqlen_q,
+                           shapes.seqlen_k,
+                           shapes.nhead_q,
+                           shapes.gqa_ratio,
+                           shapes.head_dim,
+                           softmax_scale);
+    // As in Sol-Attn, the LSE counts the pooled columns, so it merges exactly across ranks that
+    // routed consistently.
+    set_lse_kernarg(
+        sol.dense, lse, cfg, q, shapes.batch, shapes.nhead_q, shapes.seqlen_q, "Sol^3");
+    sol.ptr_kv_block_indices.value = kv_idx.data_ptr();
+    sol.ptr_lut_start.value        = start.data_ptr();
+    sol.ptr_lut_count.value        = count.data_ptr();
+    sol.ptr_mean_k.value           = mean_k.data_ptr();
+    sol.ptr_mean_v.value           = mean_v.data_ptr();
+    sol.ptr_block_bitmap.value     = block_remaining.data_ptr();
+    sol.s_mean_k_Seqs.value        = byte_stride(mean_k, 1, "pooled K sequence stride");
+    sol.s_mean_k_Hs.value          = byte_stride(mean_k, 2, "pooled K head stride");
+    sol.s_mean_k_Bs.value          = byte_stride(mean_k, 0, "pooled K batch stride");
+    sol.s_mean_v_Seqs.value        = byte_stride(mean_v, 1, "pooled V sequence stride");
+    sol.s_mean_v_Hs.value          = byte_stride(mean_v, 2, "pooled V head stride");
+    sol.s_mean_v_Bs.value          = byte_stride(mean_v, 0, "pooled V batch stride");
+    sol.s_num_kv_blocks.value      = static_cast<uint32_t>(kv_tiles);
+    sol.s_bitmap_Ds.value          = static_cast<uint32_t>(remaining_ds);
+    if(use_sorted)
+    {
+        sol.ptr_work_table.value = work_table.data_ptr();
+    }
+    args.ptr_token_ids.value   = tokens.data_ptr();
+    args.ptr_token_start.value = t_start.data_ptr();
+    args.ptr_token_count.value = t_count.data_ptr();
 
     launch_row(arch,
                cfg,

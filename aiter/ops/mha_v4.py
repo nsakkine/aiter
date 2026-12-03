@@ -61,6 +61,7 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
+from aiter.ops.triton.attention.sol3_route import sol3_prepare
 from aiter.ops.triton.attention.utils import (
     block_attn_mask_to_ragged_lut,
     lse_merge,
@@ -71,6 +72,7 @@ from aiter.ops.triton.utils._triton import arch_info
 __all__ = (
     "MHA_V4_BLOCK_SPARSE_MODES",
     "MHA_V4_LOG2E",
+    "MHA_V4_SOL3_MODE",
     "MHA_V4_SOL_MODE",
     "MHA_V4_SPARSE_MODE",
     "AttentionFormat",
@@ -89,6 +91,7 @@ __all__ = (
     "mha_v4_q_multiplier",
     "mha_v4_ragged_kv",
     "mha_v4_sol",
+    "mha_v4_sol3",
     "mha_v4_sparse_work_table",
     "mxfp4_k_view",
     "mxfp4_v_view",
@@ -359,6 +362,10 @@ MHA_V4_SPARSE_MODE = 1
 # with a pooled approximate pass, so they share the sparse modes' block geometry.
 MHA_V4_SOL_MODE = 2
 MHA_V4_BLOCK_SPARSE_MODES = (MHA_V4_SPARSE_MODE, MHA_V4_SOL_MODE)
+# mode=4 selects the Sol^3 rows: Sol-Attn plus a pass over individually selected keys. They exist
+# for few recipes, so a geometry query only takes them into account when it names this mode.
+MHA_V4_SOL3_MODE = 4
+_MHA_V4_TILED_MODES = (*MHA_V4_BLOCK_SPARSE_MODES, MHA_V4_SOL3_MODE)
 
 # Shared-K component, relative to a typical K row, above which removing it improves quantization.
 # Real video models run to 0.67 (HunyuanVideo 1.5) and 0.76 (Wan) at the extreme, and on the one
@@ -542,9 +549,11 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
         if mode not in by_mode:
             raise ValueError(
                 f"mode={mode} is not block-sparse; MHA v4 geometry is a property of the "
-                f"{MHA_V4_BLOCK_SPARSE_MODES} rows"
+                f"{_MHA_V4_TILED_MODES} rows"
             )
         by_mode = {mode: by_mode[mode]}
+    else:
+        by_mode = {mode: by_mode[mode] for mode in MHA_V4_BLOCK_SPARSE_MODES}
     # Intersected rather than unioned: a caller that named no mode builds one mask and may route it
     # either way, so a geometry is only usable when every mode can serve it. A mode this arch ships
     # no rows for cannot be routed to at all, so it does not constrain the mask.
@@ -645,7 +654,7 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
     gfx = get_gfx()
     manifest = _mha_v4_manifest_path(gfx)
     by_mode: dict[int, set[tuple[int, ...]]] = {
-        mode: set() for mode in MHA_V4_BLOCK_SPARSE_MODES
+        mode: set() for mode in _MHA_V4_TILED_MODES
     }
     try:
         with open(manifest, newline="") as handle:
@@ -1615,6 +1624,205 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
+def _fmha_v4_fwd_sol3_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    out: Tensor,
+    q_format: int,
+    k_format: int,
+    v_format: int,
+    v_pack: int,
+    q_scale_mode: int,
+    k_scale_mode: int,
+    v_scale_mode: int,
+    softmax_scale: float,
+    kv_block_indices: Tensor,
+    lut_start: Tensor,
+    lut_count: Tensor,
+    mean_k: Tensor,
+    mean_v: Tensor,
+    block_remaining: Tensor,
+    token_ids: Tensor,
+    token_start: Tensor,
+    token_count: Tensor,
+    q_tile: int = 0,
+    kv_tile: int = 0,
+    lse: Optional[Tensor] = None,  # noqa: UP045
+    sorted_dispatch: int = -1,
+) -> None:
+    del q, k, v, q_descale, k_descale, v_descale, out, lse
+    del q_format, k_format, v_format, v_pack
+    del q_scale_mode, k_scale_mode, v_scale_mode, softmax_scale
+    del kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+    del mean_k, mean_v, block_remaining, token_ids, token_start, token_count
+    del sorted_dispatch
+
+
+@compile_ops(
+    "module_fmha_v4_fwd",
+    fc_name="fmha_v4_fwd_sol3",
+    gen_fake=_fmha_v4_fwd_sol3_fake,
+)
+def _fmha_v4_fwd_sol3(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    out: Tensor,
+    q_format: int,
+    k_format: int,
+    v_format: int,
+    v_pack: int,
+    q_scale_mode: int,
+    k_scale_mode: int,
+    v_scale_mode: int,
+    softmax_scale: float,
+    kv_block_indices: Tensor,
+    lut_start: Tensor,
+    lut_count: Tensor,
+    mean_k: Tensor,
+    mean_v: Tensor,
+    block_remaining: Tensor,
+    token_ids: Tensor,
+    token_start: Tensor,
+    token_count: Tensor,
+    q_tile: int = 0,
+    kv_tile: int = 0,
+    lse: Optional[Tensor] = None,  # noqa: UP045
+    sorted_dispatch: int = -1,
+) -> None: ...
+
+
+@_launch_op("aiter::mha_v4_fwd_sol3_launch")
+def _mha_v4_fwd_sol3_launch(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    out: Tensor,
+    q_format: int,
+    k_format: int,
+    v_format: int,
+    v_pack: int,
+    q_scale_mode: int,
+    k_scale_mode: int,
+    v_scale_mode: int,
+    softmax_scale: float,
+    kv_block_indices: Tensor,
+    lut_start: Tensor,
+    lut_count: Tensor,
+    mean_k: Tensor,
+    mean_v: Tensor,
+    block_remaining: Tensor,
+    token_ids: Tensor,
+    token_start: Tensor,
+    token_count: Tensor,
+    lse: Optional[Tensor],  # noqa: UP045
+    q_tile: int = 0,
+    kv_tile: int = 0,
+    sorted_dispatch: int = -1,
+) -> None:
+    _fmha_v4_fwd_sol3(
+        q,
+        k,
+        v,
+        q_descale,
+        k_descale,
+        v_descale,
+        out,
+        q_format,
+        k_format,
+        v_format,
+        v_pack,
+        q_scale_mode,
+        k_scale_mode,
+        v_scale_mode,
+        softmax_scale,
+        kv_block_indices,
+        lut_start,
+        lut_count,
+        mean_k,
+        mean_v,
+        block_remaining,
+        token_ids,
+        token_start,
+        token_count,
+        q_tile,
+        kv_tile,
+        lse,
+        sorted_dispatch,
+    )
+
+
+@_mha_v4_fwd_sol3_launch.register_fake
+def _mha_v4_fwd_sol3_launch_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    out: Tensor,
+    q_format: int,
+    k_format: int,
+    v_format: int,
+    v_pack: int,
+    q_scale_mode: int,
+    k_scale_mode: int,
+    v_scale_mode: int,
+    softmax_scale: float,
+    kv_block_indices: Tensor,
+    lut_start: Tensor,
+    lut_count: Tensor,
+    mean_k: Tensor,
+    mean_v: Tensor,
+    block_remaining: Tensor,
+    token_ids: Tensor,
+    token_start: Tensor,
+    token_count: Tensor,
+    lse: Optional[Tensor],  # noqa: UP045
+    q_tile: int = 0,
+    kv_tile: int = 0,
+    sorted_dispatch: int = -1,
+) -> None:
+    del q, k, v, q_descale, k_descale, v_descale, out, lse
+    del q_format, k_format, v_format, v_pack
+    del q_scale_mode, k_scale_mode, v_scale_mode, softmax_scale
+    del kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+    del mean_k, mean_v, block_remaining, token_ids, token_start, token_count
+    del sorted_dispatch
+
+
+def _sol3_tokens(
+    block_remaining: Optional[Tensor],  # noqa: UP045
+    token_ids: Optional[Tensor],  # noqa: UP045
+    token_start: Optional[Tensor],  # noqa: UP045
+    token_count: Optional[Tensor],  # noqa: UP045
+) -> Optional[tuple[Tensor, Tensor, Tensor, Tensor]]:  # noqa: UP045
+    present = (
+        block_remaining is not None,
+        token_ids is not None,
+        token_start is not None,
+        token_count is not None,
+    )
+    if not any(present):
+        return None
+    if not all(present):
+        raise ValueError(
+            "block_remaining, token_ids, token_start and token_count must all be set or all "
+            "omitted"
+        )
+    return block_remaining, token_ids, token_start, token_count
+
+
 def _lse_unsupported(
     q_format: AttentionFormat, v_format: AttentionFormat
 ) -> Optional[str]:  # noqa: UP045
@@ -1715,6 +1923,13 @@ def _validate_gqa_heads(query_heads: int, kv_heads: int, operation: str) -> None
         raise ValueError(f"{operation} supports power-of-two GQA ratios up to 16")
 
 
+_MHA_V4_MODE_NAMES = {
+    MHA_V4_SPARSE_MODE: "sorted-sparse",
+    MHA_V4_SOL_MODE: "Sol-Attn",
+    MHA_V4_SOL3_MODE: "Sol^3",
+}
+
+
 def _check_block_tile(
     q_format: AttentionFormat,
     k_format: AttentionFormat,
@@ -1736,7 +1951,7 @@ def _check_block_tile(
     q_tile, kv_tile = tuple(block_tile)
     if kv_tile > 0 and mha_v4_kv_tile_for_q_tile(q_tile, operands, mode) == kv_tile:
         return
-    mode_name = "Sol-Attn" if mode == MHA_V4_SOL_MODE else "sorted-sparse"
+    mode_name = _MHA_V4_MODE_NAMES[mode]
     if not mha_v4_block_tiles(operands, mode):
         raise NotImplementedError(
             f"{mode_name} MHA v4 has no {get_gfx()} row for "
@@ -1784,6 +1999,10 @@ def mha_v4_packed(
     sorted_dispatch: Optional[bool] = None,  # noqa: UP045
     mean_k_var_scale: Optional[Tensor] = None,  # noqa: UP045
     sol_tilt: Optional[tuple[int, int, Tensor]] = None,  # noqa: UP045
+    block_remaining: Optional[Tensor] = None,  # noqa: UP045
+    token_ids: Optional[Tensor] = None,  # noqa: UP045
+    token_start: Optional[Tensor] = None,  # noqa: UP045
+    token_count: Optional[Tensor] = None,  # noqa: UP045
 ) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
     """Launch non-causal MHA v4 over pre-quantized BSHD operands.
 
@@ -1867,9 +2086,42 @@ def mha_v4_packed(
     adds its K-scale plane stride after them. The mxfp8, bf16fp8 and bf16 rows take
     sol_tilt_scaled_params' three-element tensor: the same value shift and score multiplier, plus
     the row's second plane stride.
+
+    Passing block_remaining, token_ids, token_start and token_count with the LUT and
+    mean_k / mean_v, and no block_bitmap, selects Sol^3 (mode 4) instead. The LUT holds the
+    Full blocks. token_ids[token_start[w]:][:token_count[w]] are the keys work item w computes
+    exactly besides them, and block_remaining, uint8 (work items, ts_kv * ceil(blocks / ts_kv)),
+    holds per block the keys not computed exactly, which weight its pooled column (0 on the LUT).
+    aiter.ops.triton.attention.sol3_route.sol3_prepare() builds them all. Sol^3 rows take no
+    pooled scales, K variance, tilt or KV ranges; sorted_dispatch orders by exact blocks plus
+    gathered key tiles.
     """
     lut = _packed_lut_triple(kv_block_indices, lut_start, lut_count)
-    pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
+    sol3 = _sol3_tokens(block_remaining, token_ids, token_start, token_count)
+    if sol3 is None:
+        pooled = _sol_attn_triple(mean_k, mean_v, block_bitmap)
+    else:
+        pooled = None
+        if mean_k is None or mean_v is None or block_bitmap is not None:
+            raise ValueError(
+                "Sol^3 takes mean_k and mean_v with its token tensors, and block_remaining in "
+                "place of block_bitmap"
+            )
+        if lut is None:
+            raise ValueError(
+                "Sol^3 MHA v4 needs the ragged LUT triple of its Full blocks"
+            )
+        if (
+            mean_k_scale is not None
+            or mean_v_scale is not None
+            or mean_k_var is not None
+            or mean_k_var_scale is not None
+            or sol_tilt is not None
+            or kv_range_tokens
+        ):
+            raise ValueError(
+                "Sol^3 MHA v4 rows take no pooled scales, K variance, tilt or KV ranges"
+            )
     if sol_tilt is not None and pooled is None:
         raise ValueError(
             "sol_tilt corrects the Sol-Attn pooled values; it needs the pooled triple"
@@ -1881,7 +2133,7 @@ def mha_v4_packed(
         )
     if mean_k_var_scale is not None and mean_k_var is None:
         raise ValueError("mean_k_var_scale is mean_k_var's scale; it needs mean_k_var")
-    if sorted_dispatch and pooled is None:
+    if sorted_dispatch and pooled is None and sol3 is None:
         raise ValueError(
             "sorted_dispatch orders the Sol-Attn launch; it needs the pooled triple "
             "(mean_k, mean_v, block_bitmap)"
@@ -2015,7 +2267,13 @@ def mha_v4_packed(
     if lut is None:
         _mha_v4_fwd_launch(*launch_args, seqlens_k, lse)
     else:
-        mode_name = "Sol-Attn" if pooled is not None else "sorted-sparse"
+        if sol3 is not None:
+            mode = MHA_V4_SOL3_MODE
+        elif pooled is not None:
+            mode = MHA_V4_SOL_MODE
+        else:
+            mode = MHA_V4_SPARSE_MODE
+        mode_name = _MHA_V4_MODE_NAMES[mode]
         operands = mha_v4_operands(
             q_format,
             k_format,
@@ -2025,7 +2283,6 @@ def mha_v4_packed(
             v_scale_mode,
             v_pack,
         )
-        mode = MHA_V4_SOL_MODE if pooled is not None else MHA_V4_SPARSE_MODE
         q_tile, kv_tile = tuple(block_tile)
         _check_block_tile(q_format, k_format, v_format, operands, mode, block_tile)
         if k.shape[1] % kv_tile != 0 and not _mha_v4_ragged_kv_from_manifest(
@@ -2036,7 +2293,22 @@ def mha_v4_packed(
                 f"multiple of {kv_tile} for q={q_format.name} k={k_format.name} "
                 f"v={v_format.name} at {q_tile}x{kv_tile}"
             )
-        if pooled is None:
+        if sol3 is not None:
+            _mha_v4_fwd_sol3_launch(
+                *launch_args,
+                *lut,
+                mean_k,
+                mean_v,
+                *sol3,
+                lse,
+                q_tile,
+                kv_tile,
+                -1 if sorted_dispatch is None else int(bool(sorted_dispatch)),
+            )
+            # The pooled pass folds ln(kv_tile) out of the LSE as Sol-Attn's does.
+            if lse is not None:
+                lse.add_(math.log(kv_tile))
+        elif pooled is None:
             _mha_v4_fwd_sparse_launch(*launch_args, *lut, lse, q_tile, kv_tile)
         else:
             _mha_v4_fwd_sol_launch(
@@ -3568,4 +3840,95 @@ def _mha_v4_sol_mx(
         kv_range_tokens=kv_range_tokens,
         sorted_dispatch=sorted_dispatch,
         v_pack=v_pack,
+    )
+
+
+def mha_v4_sol3(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    beta1: float = 1.9,
+    beta2: float = 0.0,
+    beta3: float = 1.125,
+    softmax_scale: Optional[float] = None,  # noqa: UP045
+    out: Optional[Tensor] = None,  # noqa: UP045
+    return_lse: bool = False,
+    force_block_mask: Optional[Tensor] = None,  # noqa: UP045
+    token_capacity: Optional[int] = None,  # noqa: UP045
+    sorted_dispatch: Optional[bool] = None,  # noqa: UP045
+) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
+    """Route BF16 BSHD operands with Sol^3 and run non-causal Sol^3 MHA v4 (mode 4).
+
+    Sol^3 routes each query tile in three levels. The blocks above ``beta1`` and the blocks near
+    the diagonal are computed exactly (Full). Of the rest, the blocks whose estimated softmax
+    mass is below the row's mean plus ``beta2`` standard deviations are pooled (Pure). Inside the
+    other blocks (Mixed), the keys scoring above the mean plus ``beta3`` standard deviations of
+    the row's Mixed keys are computed exactly, and the remaining keys of every non-Full block
+    contribute through that block's pooled key and value, weighted by their number. See
+    aiter.ops.triton.attention.sol3_route.sol3_prepare for the routing and its arguments.
+
+    Compared with mha_v4_sol at equal exact density, the token level spends the exact budget on
+    individual keys, so the error is lower for the same work. Only BF16 Q/K/V has a Sol^3 row.
+    Routing reads Q, K and V, and every shape it makes depends only on the input shapes, so this
+    composes under torch.compile(fullgraph=True).
+
+    ``force_block_mask`` (bool, broadcastable to (batch, heads, query tiles, KV blocks)) names
+    blocks to compute exactly whatever the routing selects, for example a frozen selection or a
+    minority modality. ``token_capacity`` bounds the selected keys over the whole call; a work
+    item past it computes its Mixed blocks that have a selected key exactly instead.
+    ``return_lse`` and ``sorted_dispatch`` are as in mha_v4_sol.
+    """
+    out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4_sol3")
+    bf16 = AttentionFormat.BF16
+    if return_lse:
+        _check_lse_capable(bf16, bf16)
+    recipe = _resolve_raw_recipe(bf16, bf16, bf16, None, None, None, sparse=True)
+    q_scale_mode, k_scale_mode, v_scale_mode = recipe.scale_modes
+    operands = mha_v4_operands(
+        bf16, bf16, bf16, q_scale_mode, k_scale_mode, v_scale_mode, recipe.v_pack
+    )
+    block_tile = mha_v4_block_tile(operands, MHA_V4_SOL3_MODE)
+    _check_block_tile(bf16, bf16, bf16, operands, MHA_V4_SOL3_MODE, block_tile)
+    plan = sol3_prepare(
+        q,
+        k,
+        v,
+        beta1,
+        beta2,
+        beta3,
+        softmax_scale=softmax_scale,
+        BLOCK_M=block_tile[0],
+        BLOCK_N=block_tile[1],
+        force_block_mask=force_block_mask,
+        token_capacity=token_capacity,
+    )
+    # Nothing to quantize, so the descales are placeholders the NONE scale mode ignores.
+    return mha_v4_packed(
+        q,
+        k,
+        v,
+        q,
+        k,
+        v,
+        bf16,
+        bf16,
+        bf16,
+        q_scale_mode,
+        k_scale_mode,
+        v_scale_mode,
+        v_pack=recipe.v_pack,
+        softmax_scale=softmax_scale,
+        out=out,
+        return_lse=return_lse,
+        kv_block_indices=plan["kv_block_indices"],
+        lut_start=plan["lut_start"],
+        lut_count=plan["lut_count"],
+        mean_k=plan["mean_k"],
+        mean_v=plan["mean_v"],
+        block_tile=block_tile,
+        sorted_dispatch=sorted_dispatch,
+        block_remaining=plan["block_remaining"],
+        token_ids=plan["token_ids"],
+        token_start=plan["token_start"],
+        token_count=plan["token_count"],
     )
