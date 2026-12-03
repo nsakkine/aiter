@@ -297,6 +297,27 @@ static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_ids) == 0x440);
 static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_start) == 0x450);
 static_assert(offsetof(FmhaV4Sol3Kernarg, ptr_token_count) == 0x460);
 
+// Sol^3 kernarg for a block-scaled V, 1216 bytes. An MX V shares one scale over 32 keys, so the
+// token pass cannot gather its rows; it reads an FP8 E4M3 copy of V instead, BSHD with one E8M0
+// scale per channel ([batch, key_heads, head_dim] uint8), which the value MFMA takes as its block
+// scale. The pooled V-scale image sits at 0x3A0 as on the Sol-Attn MX rows; an MXFP6 K keeps its
+// pooled scales inline in mean_k.
+struct __attribute__((packed)) FmhaV4Sol3MxKernarg
+{
+    FmhaV4Sol3Kernarg sol3;
+    ConstPointerSlot ptr_v_tok;
+    ConstPointerSlot ptr_v_tok_scale;
+    ScalarSlot s_v_tok_Seqs;
+    ScalarSlot s_v_tok_Hs;
+    ScalarSlot s_v_tok_Bs;
+};
+static_assert(sizeof(FmhaV4Sol3MxKernarg) == 1216,
+              "MHA v4 Sol^3 MX kernarg ABI must remain 1216 bytes");
+static_assert(offsetof(FmhaV4Sol3MxKernarg, ptr_v_tok) == 0x470);
+static_assert(offsetof(FmhaV4Sol3MxKernarg, ptr_v_tok_scale) == 0x480);
+static_assert(offsetof(FmhaV4Sol3MxKernarg, s_v_tok_Seqs) == 0x490);
+static_assert(offsetof(FmhaV4Sol3MxKernarg, s_v_tok_Bs) == 0x4B0);
+
 void check_format_tensor(const at::Tensor& tensor, int64_t format, const char* name)
 {
     if(format == format_id(AttentionFormat::Bf16))
@@ -2248,7 +2269,10 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
                       int64_t q_tile,
                       int64_t kv_tile,
                       std::optional<at::Tensor> lse,
-                      int64_t sorted_dispatch)
+                      int64_t sorted_dispatch,
+                      const std::optional<at::Tensor>& mean_v_scale,
+                      const std::optional<at::Tensor>& v_tok,
+                      const std::optional<at::Tensor>& v_tok_scale)
 {
     const MhaV4Recipe recipe{q_format,
                              k_format,
@@ -2270,9 +2294,42 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
 
     const auto arch = get_gpu_arch();
     const auto& cfg = find_config(arch, recipe, /*mode=*/4, shapes.head_dim, q_tile, kv_tile);
-    TORCH_CHECK(k_scale_mode != scale_mode_id(AttentionScaleMode::E8M0Per1x32) &&
-                    v_scale_mode != scale_mode_id(AttentionScaleMode::E8M0Per1x32),
-                "Sol^3 MHA v4 has no pooled-scale slots; K and V must not be E8M0_PER_1X32");
+    // A block-scaled K is supported where its pooled scales ride inline in mean_k (MXFP6); only
+    // the V-scale image needs a slot of its own.
+    const bool k_block_scaled = k_scale_mode == scale_mode_id(AttentionScaleMode::E8M0Per1x32);
+    const bool v_block_scaled = v_scale_mode == scale_mode_id(AttentionScaleMode::E8M0Per1x32);
+    TORCH_CHECK(!k_block_scaled || k_format == format_id(AttentionFormat::Fp6E2M3),
+                "Sol^3 MHA v4 supports a block-scaled K only in MXFP6, whose pooled scales are "
+                "inline in mean_k");
+    TORCH_CHECK(mean_v_scale.has_value() == v_block_scaled,
+                "Sol^3 needs mean_v_scale exactly when V's scale mode is E8M0_PER_1X32");
+    TORCH_CHECK(v_tok.has_value() == v_block_scaled && v_tok_scale.has_value() == v_block_scaled,
+                "Sol^3 needs v_tok and v_tok_scale exactly when V's scale mode is E8M0_PER_1X32");
+    if(v_block_scaled)
+    {
+        const auto& vs = mean_v_scale.value();
+        const auto& vt = v_tok.value();
+        const auto& ts = v_tok_scale.value();
+        for(const auto* t : {&vs, &vt, &ts})
+        {
+            TORCH_CHECK(t->is_cuda() && t->device() == q.device(),
+                        "Sol^3 V scales and the V token copy must be on the same GPU as Q");
+        }
+        TORCH_CHECK(vs.scalar_type() == at::ScalarType::Byte && vs.is_contiguous(),
+                    "mean_v_scale must be a contiguous uint8 E8M0 tensor");
+        TORCH_CHECK(vt.scalar_type() == at::ScalarType::Float8_e4m3fn &&
+                        vt.sizes() == torch::IntArrayRef(
+                                          {shapes.batch, shapes.seqlen_k, shapes.nhead_k, shapes.head_dim}) &&
+                        vt.stride(3) == 1,
+                    "v_tok must be FP8 E4M3 FN of shape [batch, seqlen_k, key_heads, head_dim] with a "
+                    "contiguous last dimension");
+        TORCH_CHECK(ts.scalar_type() == at::ScalarType::Byte &&
+                        ts.sizes() ==
+                            torch::IntArrayRef({shapes.batch, shapes.nhead_k, shapes.head_dim}) &&
+                        ts.is_contiguous(),
+                    "v_tok_scale must be a contiguous uint8 E8M0 tensor of shape "
+                    "[batch, key_heads, head_dim]");
+    }
     TORCH_CHECK(cfg.ragged_kv != 0 || shapes.seqlen_k % cfg.ts_kv == 0,
                 "Sol^3 MHA v4 row ",
                 cfg.knl_name,
@@ -2322,6 +2379,10 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
                 "mean_k and mean_v must have shape [batch, num_kv_blocks, key_heads, head_dim]");
     TORCH_CHECK(mean_k.stride(3) == 1 && mean_v.stride(3) == 1,
                 "Sol^3 pooled tensors must have contiguous last dimensions");
+    if(k_block_scaled)
+    {
+        check_mxfp6_k_record_storage(mean_k, remaining_ds, "mean_k");
+    }
     TORCH_CHECK(block_remaining.scalar_type() == at::ScalarType::Byte &&
                     block_remaining.dim() == 2 &&
                     block_remaining.sizes() == torch::IntArrayRef({lut_rows, remaining_ds}) &&
@@ -2374,8 +2435,9 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
     }
 
     const at::Tensor k_scale = launch_k_scale(cfg, k_descale);
-    FmhaV4Sol3Kernarg args{};
-    auto& sol = args.sol;
+    FmhaV4Sol3MxKernarg mx_args{};
+    auto& args = mx_args.sol3;
+    auto& sol  = args.sol;
     populate_dense_kernarg(sol.dense,
                            q,
                            k,
@@ -2417,11 +2479,21 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
     args.ptr_token_ids.value   = tokens.data_ptr();
     args.ptr_token_start.value = t_start.data_ptr();
     args.ptr_token_count.value = t_count.data_ptr();
+    if(v_block_scaled)
+    {
+        const auto& vt                = v_tok.value();
+        sol.ptr_mean_v_scale.value    = mean_v_scale.value().data_ptr();
+        mx_args.ptr_v_tok.value       = vt.data_ptr();
+        mx_args.ptr_v_tok_scale.value = v_tok_scale.value().data_ptr();
+        mx_args.s_v_tok_Seqs.value    = byte_stride(vt, 1, "V token copy sequence stride");
+        mx_args.s_v_tok_Hs.value      = byte_stride(vt, 2, "V token copy head stride");
+        mx_args.s_v_tok_Bs.value      = byte_stride(vt, 0, "V token copy batch stride");
+    }
 
     launch_row(arch,
                cfg,
-               &args,
-               sizeof(args),
+               &mx_args,
+               v_block_scaled ? sizeof(mx_args) : sizeof(args),
                use_sorted ? lut_rows : q_tiles,
                use_sorted ? 1 : shapes.nhead_q,
                use_sorted ? 1 : shapes.batch);

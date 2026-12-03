@@ -130,7 +130,10 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("q_tile")          = 0,
           py::arg("kv_tile")         = 0,
           py::arg("lse")             = std::nullopt,
-          py::arg("sorted_dispatch") = -1);
+          py::arg("sorted_dispatch") = -1,
+          py::arg("mean_v_scale")    = std::nullopt,
+          py::arg("v_tok")           = std::nullopt,
+          py::arg("v_tok_scale")     = std::nullopt);
     m.def("mha_v4_sparse_work_table",
           &aiter::torch_itfs::mha_v4_sparse_work_table,
           py::arg("lut_count"),

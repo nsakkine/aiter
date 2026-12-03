@@ -638,9 +638,11 @@ def _quantize_mxfp6_k_raw_fake(
     )
 
 
-@torch.library.custom_op("aiter::mha_v4_quantize_v_fp8", mutates_args=())
-def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
-    """Quantize hd128 BSHD V to FP8 with one FP32 scale per channel."""
+def _quantize_v_fp8_per_channel(
+    input: Tensor, power_of_two: bool
+) -> tuple[Tensor, Tensor, Optional[Tensor]]:  # noqa: UP045
+    """FP8 V with one FP32 scale per channel, optionally rounded up to a power of two, in which
+    case the third result is its uint8 biased exponent; None otherwise."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "FP8 V quantization")
     fp8_max = torch.finfo(dtypes.fp8).max
     scale_block_k = 256
@@ -650,6 +652,11 @@ def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
         (batch * heads, scale_blocks, head_dim), dtype=torch.float32
     )
     scale = input.new_empty((batch, heads, head_dim), dtype=torch.float32)
+    exponent = (
+        input.new_empty((batch, heads, head_dim), dtype=torch.uint8)
+        if power_of_two
+        else None
+    )
     sage_quant_v_amax_partial_kernel[(batch * heads * scale_blocks,)](
         input,
         partial,
@@ -667,11 +674,13 @@ def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
     sage_quant_v_amax_finalize_kernel[(triton.cdiv(head_dim, 32), batch * heads)](
         partial,
         scale,
+        exponent,
         scale_blocks,
         D=head_dim,
         FP8_MAX=fp8_max,
         BLOCK_N=scale_reduce_block,
         BLOCK_D=32,
+        POW2=power_of_two,
         num_warps=4,
     )
     block_k = 64
@@ -700,6 +709,13 @@ def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
         num_stages=3,
         num_warps=8,
     )
+    return quantized, scale, exponent
+
+
+@torch.library.custom_op("aiter::mha_v4_quantize_v_fp8", mutates_args=())
+def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
+    """Quantize hd128 BSHD V to FP8 with one FP32 scale per channel."""
+    quantized, scale, _ = _quantize_v_fp8_per_channel(input, power_of_two=False)
     return quantized, scale
 
 
@@ -708,6 +724,27 @@ def _quantize_v_fp8_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     batch, _, heads, head_dim = input.shape
     return input.new_empty(input.shape, dtype=dtypes.fp8), input.new_empty(
         (batch, heads, head_dim), dtype=torch.float32
+    )
+
+
+@torch.library.custom_op("aiter::mha_v4_quantize_v_fp8_e8m0", mutates_args=())
+def quantize_v_fp8_e8m0(input: Tensor) -> tuple[Tensor, Tensor]:
+    """Quantize hd128 BSHD V to FP8 with one E8M0 scale per (batch, head, channel).
+
+    A power-of-two per-channel scale is an MX block scale that happens to be the same for every
+    block of keys, so a value MFMA can take it as such over keys gathered from anywhere in the
+    sequence. Sol^3's MXFP6 token pass reads V this way. Returns the FP8 BSHD tensor and the uint8
+    [batch, heads, head_dim] biased exponents.
+    """
+    quantized, _, exponent = _quantize_v_fp8_per_channel(input, power_of_two=True)
+    return quantized, exponent
+
+
+@quantize_v_fp8_e8m0.register_fake
+def _quantize_v_fp8_e8m0_fake(input: Tensor) -> tuple[Tensor, Tensor]:
+    batch, _, heads, head_dim = input.shape
+    return input.new_empty(input.shape, dtype=dtypes.fp8), input.new_empty(
+        (batch, heads, head_dim), dtype=torch.uint8
     )
 
 

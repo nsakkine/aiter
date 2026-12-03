@@ -156,7 +156,9 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
 // of them), then the pooled pass with every block's column weighted by block_remaining, its keys
 // not computed exactly. aiter.ops.triton.attention.sol3_route.sol3_prepare() builds all of them.
 // The LSE is the one softmax the three passes share, as in fmha_v4_fwd_sol. sorted_dispatch as
-// there, ordering by exact blocks plus gathered key tiles.
+// there, ordering by exact blocks plus gathered key tiles. A block-scaled V (the MXFP6 row) also
+// takes its pooled scale image, mean_v_scale, and the FP8 copy of V the token pass gathers, v_tok
+// with one E8M0 scale per channel in v_tok_scale; other rows take none of the three.
 void fmha_v4_fwd_sol3(const at::Tensor& q,
                       const at::Tensor& k,
                       const at::Tensor& v,
@@ -184,7 +186,10 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
                       int64_t q_tile,
                       int64_t kv_tile,
                       std::optional<at::Tensor> lse,
-                      int64_t sorted_dispatch);
+                      int64_t sorted_dispatch,
+                      const std::optional<at::Tensor>& mean_v_scale,
+                      const std::optional<at::Tensor>& v_tok,
+                      const std::optional<at::Tensor>& v_tok_scale);
 
 // The work table fmha_v4_fwd_sparse builds internally, exposed so its ordering can be tested.
 // Reordering a permutation costs only load balance, but the table must stay a permutation: each

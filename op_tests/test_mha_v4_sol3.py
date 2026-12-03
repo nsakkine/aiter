@@ -5,7 +5,9 @@
 
 The emulation computes, per work item, the softmax over its Full blocks and selected keys plus
 one pooled column per other block, weighted by that block's remaining keys, from the tensors
-sol3_prepare() returned. Run as a script: python3 op_tests/test_mha_v4_sol3.py
+sol3_prepare() returned. MXFP6 is held to the error dense MXFP6 MHA v4 makes against BF16 on
+the same operands, since its quantization dominates. Run as a script:
+python3 op_tests/test_mha_v4_sol3.py
 """
 
 import math
@@ -15,6 +17,7 @@ import torch
 from aiter.ops.mha_v4 import (
     MHA_V4_SOL3_MODE,
     AttentionFormat,
+    AttentionPack,
     AttentionScaleMode,
     mha_v4,
     mha_v4_block_tile,
@@ -24,6 +27,7 @@ from aiter.ops.mha_v4 import (
 from aiter.ops.triton.attention.sol3_route import sol3_prepare
 
 BF16 = AttentionFormat.BF16
+MXFP6 = AttentionFormat.MXFP6
 CASES = [
     # (batch, seqlen_q, seqlen_k, heads_q, heads_kv)
     (1, 4096, 4096, 2, 2),
@@ -140,6 +144,76 @@ def test_case(case, seed):
     )
 
 
+def _plan_tile(fmt):
+    scale_mode = (
+        AttentionScaleMode.E8M0_PER_1X32 if fmt == MXFP6 else AttentionScaleMode.NONE
+    )
+    v_pack = AttentionPack.V_FOR_FP6_P if fmt == MXFP6 else AttentionPack.DEFAULT
+    return mha_v4_block_tile(
+        mha_v4_operands(fmt, fmt, fmt, scale_mode, scale_mode, scale_mode, v_pack),
+        MHA_V4_SOL3_MODE,
+    )
+
+
+def test_case_mxfp6(case, seed):
+    q, k, v = operands(*case, seed=seed)
+    tile = _plan_tile(MXFP6)
+    plan = sol3_prepare(q, k, v, BLOCK_M=tile[0], BLOCK_N=tile[1])
+    out, lse = mha_v4_sol3(q, k, v, return_lse=True, qkv_format=MXFP6)
+    ref, ref_lse = emulate(q, k, v, plan, tile)
+    floor = rel(mha_v4(q, k, v, MXFP6, MXFP6, MXFP6), mha_v4(q, k, v, BF16, BF16, BF16))
+    cos = (
+        torch.nn.functional.cosine_similarity(
+            out.float().flatten(0, 2), ref.flatten(0, 2), dim=1
+        )
+        .min()
+        .item()
+    )
+    err = rel(out, ref)
+    tokens = plan["token_count"].float().mean().item()
+    check(
+        f"{case} MXFP6 vs emulation",
+        err < 1.25 * floor and cos > 0.98,
+        f"rel {err:.4f} (dense MXFP6 {floor:.4f}) min-row-cos {cos:.4f}, {tokens:.0f} keys/item",
+    )
+    lse_err = (lse - ref_lse).abs().max().item()
+    check(f"{case} MXFP6 lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
+    again = mha_v4_sol3(q, k, v, qkv_format=MXFP6)
+    check(f"{case} MXFP6 repeat", torch.equal(again, out), "bitwise identical")
+    raster = mha_v4_sol3(q, k, v, qkv_format=MXFP6, sorted_dispatch=False)
+    check(
+        f"{case} MXFP6 raster dispatch",
+        torch.equal(raster, out),
+        "bitwise identical to sorted",
+    )
+
+
+def test_rows_without_exact_blocks(fmt):
+    # No local band and an unreachable Full threshold leave every row only tokens and pooled
+    # blocks, which the kernels reach through their no-exact-tile path.
+    q, k, v = operands(1, 2048, 2048, 4, 2, seed=6)
+    tile = _plan_tile(fmt)
+    plan = sol3_prepare(
+        q, k, v, beta1=1e9, BLOCK_M=tile[0], BLOCK_N=tile[1], local_band=False
+    )
+    assert not plan["full_mask"].any() and plan["token_count"].min() > 0
+    out = mha_v4_sol3(q, k, v, beta1=1e9, qkv_format=fmt, local_band=False)
+    ref, _ = emulate(q, k, v, plan, tile)
+    err = rel(out, ref)
+    if fmt == MXFP6:
+        bound = 1.25 * rel(
+            mha_v4(q, k, v, MXFP6, MXFP6, MXFP6), mha_v4(q, k, v, BF16, BF16, BF16)
+        )
+    else:
+        bound = 1e-2
+    tokens = plan["token_count"].float().mean().item()
+    check(
+        f"{fmt.name} rows without exact blocks",
+        err < bound,
+        f"rel {err:.4f} (bound {bound:.4f}), {tokens:.0f} keys/item",
+    )
+
+
 def test_force_all_is_dense():
     q, k, v = operands(1, 2048, 2048, 2, 2, seed=3)
     out = mha_v4_sol3(
@@ -162,12 +236,14 @@ def test_overflow_stays_close():
     )
 
 
-def test_compile():
+def test_compile(fmt=BF16):
     q, k, v = operands(2, 3000, 3000, 4, 2, seed=5)
-    eager = mha_v4_sol3(q, k, v)
-    compiled = torch.compile(mha_v4_sol3, fullgraph=True, dynamic=False)(q, k, v)
+    eager = mha_v4_sol3(q, k, v, qkv_format=fmt)
+    compiled = torch.compile(mha_v4_sol3, fullgraph=True, dynamic=False)(
+        q, k, v, qkv_format=fmt
+    )
     check(
-        "torch.compile fullgraph",
+        f"{fmt.name} torch.compile fullgraph",
         torch.equal(compiled, eager),
         "bitwise identical to eager",
     )
@@ -179,6 +255,11 @@ def main():
     test_force_all_is_dense()
     test_overflow_stays_close()
     test_compile()
+    for i, case in enumerate(CASES):
+        test_case_mxfp6(case, seed=i)
+    for fmt in (BF16, MXFP6):
+        test_rows_without_exact_blocks(fmt)
+    test_compile(MXFP6)
     print("ALL PASSED")
 
 
