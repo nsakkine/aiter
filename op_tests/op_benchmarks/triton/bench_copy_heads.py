@@ -22,16 +22,15 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     positive_int,
     pow2_int,
 )
-from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
-    get_caller_name_no_ext,
+from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 
 # (sequence, heads)
 DEFAULT_SHAPES = [(9419, 40), (18838, 40), (37676, 40)]
 DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
-_OUT_VALS_KEYS = ["src", "dst"]
+_POOL_KEYS = ["src", "dst"]
 
 
 def _inputs(sequence, heads, head_dim, dtype):
@@ -54,15 +53,14 @@ def benchmark(args):
         plot_name=get_caller_name_no_ext(),
         args={},
     )
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([config])
     def bench_copy_heads(sequence, heads, provider):
         gen = functools.partial(_inputs, sequence, heads, args.head_dim, dtype)
-        rot_bufs = generate_rotating_buffers_pool(
-            [gen], [_OUT_VALS_KEYS], **kwargs_rot_bufs
-        )
+        bencher.build_pool([gen], [_POOL_KEYS])
 
         def copy(src, dst):
             if provider == "triton":
@@ -70,7 +68,7 @@ def benchmark(args):
             else:
                 dst.copy_(src.transpose(0, 1))
 
-        ms = do_bench_aiter_triton(copy, rot_bufs, **kwargs_do_bench_graph)
+        ms = bencher.bench(copy)
         if args.metric == "time":
             return ms * 1e3
         moved = 2 * sequence * heads * args.head_dim * dtype.itemsize
