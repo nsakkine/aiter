@@ -14,6 +14,15 @@ buffer and puts it to every node peer. It attends to the own chunk with the stoc
 and to the remote chunks with its ARRIVAL_WAIT build, whose workgroups wait for their head's
 chunks to land, and merges the partial results by LSE.
 
+The quantized recipes quantize Q, K and V per call and move them quantized: each head's parts
+(data, and E8M0 scales where they are per token) are one put each, into receive buffers that
+the ARRIVAL_WAIT build reads as one sequence. For MXFP6 and MXFP4 every scale is per 32
+elements of a token or of a 32-token block within a 128-token tile, so a chunk quantized alone
+equals its slice of the whole sequence quantized at once, and no scale needs agreeing between
+ranks; the own chunk goes straight into the gather's send buffers (see _MxOperands). FP8,
+INT8_FP8 and MXFP8 have per-tensor scales (all three operands, or MXFP8's V), which each call
+agrees on with an all-reduce of the amaxes over the group (see _StagedOperands).
+
 With M > 1 nodes, each rank also sends its Q chunk to the other ranks of its Q group, attends
 the visiting Q chunks to its own node's K/V and sends each partial O and LSE back, so K/V never
 leaves a node. The Q group's puts are SDMA when the group is on one host and RDMA (MORI GDA)
@@ -38,16 +47,24 @@ import struct
 
 import torch
 import torch.distributed as dist
+import triton
 
+from aiter import dtypes
 from aiter.jit.core import AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.arrival_comm import RdmaExchange, SdmaExchange, SdmaGather
+from aiter.ops.flydsl.arrival_comm import (
+    RdmaExchange,
+    SdmaExchange,
+    SdmaGather,
+    SdmaPieceGather,
+)
 from aiter.ops.triton.attention.utils import copy_heads, lse_merge
 
 __all__ = ["FusedGatherAttention"]
 
 # Kernarg of the dense MHA v4 rows (16-byte slots, as aiter's populate_dense_kernarg and
-# set_lse_kernarg fill them), then the four slots of the ARRIVAL_WAIT builds.
+# set_lse_kernarg fill them), then the four slots of the ARRIVAL_WAIT builds and the two that
+# the block-scaled ones add for their head-major Q / K scales.
 _FIELDS = (
     "ptr_o",
     "ptr_q",
@@ -94,13 +111,23 @@ _FIELDS = (
     "s_wait_base",
     "s_wait_peers",
     "ptr_wait_err",
+    "s_q_scale_row",
+    "s_k_scale_row",
 )
 _OFF = {name: 16 * i for i, name in enumerate(_FIELDS)}
 _DENSE_KERNARG = 656
-_ARRIVAL_KERNARG = 720
 # The hd128 MHA v4 rows run 8 waves per workgroup.
 _WORKGROUP = 512
-_FORMATS = {torch.bfloat16: "2"}
+
+# Recipe -> the manifest columns of its dense row: q/k/v formats, v_pack, q/k/v scale modes.
+_ROWS = {
+    "bf16": ("2", "2", "2", "0", "0", "0", "0"),
+    "fp8": ("3", "3", "3", "0", "1", "1", "1"),
+    "i8fp8": ("10", "10", "3", "0", "1", "1", "1"),
+    "mxfp8": ("3", "3", "3", "0", "5", "5", "1"),
+    "mxfp6": ("7", "7", "7", "1", "5", "5", "5"),
+    "mxfp4": ("9", "9", "9", "1", "5", "5", "5"),
+}
 
 _HIP = None
 
@@ -146,19 +173,22 @@ def _manifest(path):
         return list(csv.DictReader(line for line in handle if not line.startswith("#")))
 
 
-def _code_objects(dtype, head_dim):
-    """((path, symbol, ts_qo) of the dense MHA v4 row, (path, symbol, ts_qo) of its
-    ARRIVAL_WAIT build, arrival queues) for this GPU."""
+def _code_objects(recipe, head_dim):
+    """((path, symbol, ts_qo, kernarg bytes) of the dense MHA v4 row, the same of its
+    ARRIVAL_WAIT build, arrival queues, puts per head) for this GPU."""
     gfx = get_gfx_runtime()
     asm = os.path.join(
         os.environ.get("AITER_ASM_DIR", os.path.join(AITER_ROOT_DIR, "hsa")), gfx
     )
-    fmt = _FORMATS.get(dtype)
+    q, k, v, v_pack, q_mode, k_mode, v_mode = _ROWS[recipe]
     want = {
-        "q_format": fmt,
-        "k_format": fmt,
-        "v_format": fmt,
-        "o_format": fmt,
+        "q_format": q,
+        "k_format": k,
+        "v_format": v,
+        "o_format": "2",
+        "q_scale_mode": q_mode,
+        "k_scale_mode": k_mode,
+        "v_scale_mode": v_mode,
         "hdim_q": str(head_dim),
         "hdim_v": str(head_dim),
     }
@@ -171,15 +201,12 @@ def _code_objects(dtype, head_dim):
     arrival = next((r for r in rows if all(r[k] == v for k, v in want.items())), None)
     if arrival is None:
         raise ValueError(
-            f"no ARRIVAL_WAIT MHA v4 row for {dtype} hd{head_dim} on {gfx}"
+            f"no ARRIVAL_WAIT MHA v4 row for {recipe} hd{head_dim} on {gfx}"
         )
     geometry = {k: arrival[k] for k in ("ts_qo", "ts_kv")}
     dense = {
         "mode": "0",
-        "v_pack": "0",
-        "q_scale_mode": "0",
-        "k_scale_mode": "0",
-        "v_scale_mode": "0",
+        "v_pack": v_pack,
         "o_scale_mode": "0",
         **want,
         **geometry,
@@ -201,13 +228,16 @@ def _code_objects(dtype, head_dim):
             os.path.join(asm, "fmha_v4_fwd", base["co_name"]),
             base["knl_name"],
             int(base["ts_qo"]),
+            _DENSE_KERNARG,
         ),
         (
             os.path.join(asm, "fmha_v4_fwd_arrival", arrival["co_name"]),
             arrival["knl_name"],
             int(arrival["ts_qo"]),
+            int(arrival["kernarg_size"]),
         ),
         int(arrival["arrival_nq"]),
+        int(arrival["arrival_puts"]),
     )
 
 
@@ -227,10 +257,11 @@ def _parts(o):
 
 class _AsmFmha:
     """Direct launcher for a dense hd128 MHA v4 row, from strided BSHD views, so that a slot
-    range of a receive buffer needs no copy. `arrival` selects the ARRIVAL_WAIT kernarg.
+    range of a receive buffer needs no copy. A kernarg longer than the dense one is an
+    ARRIVAL_WAIT build's.
     """
 
-    def __init__(self, path, symbol, tile_q, arrival=False):
+    def __init__(self, path, symbol, tile_q, kernarg=_DENSE_KERNARG):
         hip = _hip()
         self.module = ctypes.c_void_p()
         _check(
@@ -244,8 +275,8 @@ class _AsmFmha:
             ),
             f"hipModuleGetFunction({symbol})",
         )
-        self.tile_q, self.arrival = tile_q, arrival
-        self.size = _ARRIVAL_KERNARG if arrival else _DENSE_KERNARG
+        self.tile_q, self.arrival = tile_q, kernarg > _DENSE_KERNARG
+        self.size = kernarg
         self._size_c = ctypes.c_size_t(self.size)
 
     def __call__(
@@ -260,10 +291,21 @@ class _AsmFmha:
         wait_base=0,
         wait_peers=0,
         wait_err=None,
+        head_dim=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        seqlens_k=None,
     ):
-        """q, k, v, out: [1, S, H, D] views with unit last stride; lse: contiguous FP32
-        [1, H, Sq], or None."""
+        """q, k, v, out: [1, S, H, D] views with unit last stride (packed bytes for a
+        block-scaled row, whose logical head_dim is then passed); lse: contiguous FP32
+        [1, H, Sq], or None. q_scale, k_scale: FP32 [1] per-tensor scales, or [1, S, H, 4]
+        E8M0 views, which a stock row reads token-major whatever their strides and an
+        ARRIVAL_WAIT build at their strides; v_scale: FP32 [1], or the [1, H, tiles * 512]
+        image. seqlens_k: int32 [1], the keys to attend of the k.shape[1] that lay out the
+        scales."""
         _, sq, h, d = q.shape
+        d = head_dim or d
         buf = bytearray(self.size)
 
         def put(name, fmt, val):
@@ -300,6 +342,21 @@ class _AsmFmha:
             put("ptr_lse", "<Q", lse.data_ptr())
             put("s_lse", "<I", 1)
             put("s_lse_Hs", "<I", _bstride(lse, 1))
+        for prefix, scale in (("q", q_scale), ("k", k_scale), ("v", v_scale)):
+            if scale is not None:
+                put(f"ptr_{prefix}_descale", "<Q", scale.data_ptr())
+                if scale.dim() == 1:
+                    continue
+                put(f"s_descale_{prefix}_Bs", "<I", _bstride(scale, 0))
+                put(
+                    f"s_descale_{prefix}_Hs",
+                    "<I",
+                    _bstride(scale, 2 if prefix != "v" else 1),
+                )
+                if prefix != "v" and self.size > _OFF[f"s_{prefix}_scale_row"]:
+                    put(f"s_{prefix}_scale_row", "<I", _bstride(scale, 1))
+        if seqlens_k is not None:
+            put("ptr_kseq", "<Q", seqlens_k.data_ptr())
         if self.arrival:
             put("ptr_wait_addrs", "<Q", wait_addrs.data_ptr())
             put("s_wait_base", "<I", wait_base & 0xFFFFFFFF)
@@ -325,6 +382,320 @@ class _AsmFmha:
                 extra,
             ),
             "hipModuleLaunchKernel",
+        )
+
+
+def _bytes(t):
+    return t if t.dtype == torch.uint8 else t.view(torch.uint8)
+
+
+class _Operands:
+    """The quantized operands of a recipe as the fused gather moves them: `parts` lists
+    (name, bytes per head of the own chunk, slack after the region). Per head, every part is
+    one contiguous range of its send region and one put, into slot s of its receive region.
+    Subclasses define quantize (main stream), stage (side stream, before the puts), own_kv,
+    remote_kv, q_row (Q bytes per token) and scale_travels (whether Q's scales are a part of
+    the Q exchange)."""
+
+    def regions(self):
+        """{region: bytes} of one gather buffer."""
+        out = {}
+        for name, per_head, slack in self.parts:
+            out[f"{name}_send"] = self.H * per_head + slack
+            out[f"{name}_recv"] = self.H * self.n * per_head + slack
+        return out
+
+    def pieces(self, off):
+        """One put per part and head, into slot s of the part's receive region."""
+        return [
+            (
+                off[f"{name}_send"],
+                per_head,
+                0,
+                off[f"{name}_recv"],
+                self.n * per_head,
+                per_head,
+                per_head,
+            )
+            for name, per_head, _ in self.parts
+        ]
+
+
+class _MxOperands(_Operands):
+    """The operands of a block-scaled recipe (mxfp4, mxfp6) as the fused gather moves them.
+
+    The producers quantize the own K/V chunk straight into send regions of the gather's arena,
+    in the layouts the stock row reads: per head, every part (K, its scales for MXFP4, V, V's
+    scales) is one contiguous range, which makes it one put. The receive regions hold the same
+    parts over the (R - 1) * SL remote tokens, which the ARRIVAL_WAIT build reads as one
+    sequence. That needs SL to be a multiple of the 128-token tile, since the V scale images
+    are per tile and the build derives their head stride from the key length. MXFP4's K scales
+    come out token-major, which the stock row reads; a copy makes them head-major for the puts.
+    Q is quantized into scratch with sm_scale * log2(e) folded in, as the rows expect, and
+    copied head-major into the Q exchange when the grid has more than one node.
+    """
+
+    _TILE = 128
+    scale_travels = True
+
+    def __init__(self, recipe, heads, local_seq, ranks, dev):
+        from aiter.ops import mha_v4_quant as mq
+
+        if local_seq % self._TILE:
+            raise ValueError(
+                f"{recipe} needs local_seq to be a multiple of {self._TILE}, not {local_seq}"
+            )
+        self.recipe, self.mq = recipe, mq
+        H, SL, n = heads, local_seq, ranks - 1
+        T = SL // self._TILE
+        self.H, self.SL, self.n, self.T = H, SL, n, T
+        if recipe == "mxfp4":
+            self.q_row, self.k_row, self.v_row = (
+                64,
+                64,
+                mq.MHA_V4_MXFP4_V_PACKED_ROW_BYTES,
+            )
+            k_tile, v_tile = 8192, mq.MHA_V4_MXFP4_TILE_BYTES
+            # (part, bytes per head of the own chunk, slack after the region)
+            self.parts = [
+                ("k", T * k_tile, 2 * k_tile),
+                ("ks", SL * 4, 1024),
+                ("v", T * v_tile, mq.MHA_V4_MXFP4_V_BUFFER_SLACK_BYTES),
+                ("vs", T * 512, mq.MHA_V4_MXFP4_V_SCALE_SLACK_BYTES),
+            ]
+        else:
+            from aiter.ops.triton.quant.mxfp6_fmha_pack import (
+                FP6_K_BUFFER_SLACK_BYTES,
+                FP6_K_TILE_BYTES,
+                fp6_k_raw_buffer_sizes,
+            )
+
+            self.q_row = 96
+            self.k_row = FP6_K_TILE_BYTES // self._TILE
+            self.v_row = mq.MHA_V4_MXFP6_V_PACKED_ROW_BYTES
+            self.parts = [
+                ("k", T * FP6_K_TILE_BYTES, FP6_K_BUFFER_SLACK_BYTES),
+                (
+                    "v",
+                    T * mq.MHA_V4_MXFP6_V_TILE_BYTES,
+                    mq.MHA_V4_MXFP6_V_BUFFER_SLACK_BYTES,
+                ),
+                ("vs", T * 512, mq.MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES),
+            ]
+            # The K producer also writes token-major scales, which no MXFP6 row reads.
+            self._k_scale_tok = torch.empty(
+                fp6_k_raw_buffer_sizes(1, SL, H)[1], dtype=torch.uint8, device=dev
+            )
+        self.own = {name: per_head for name, per_head, _ in self.parts}
+        self.q_data = torch.empty(1, SL, H, self.q_row, dtype=torch.uint8, device=dev)
+        self.q_scale = mq.query_block_scale(self.q_data, 1, SL, H, 4)
+        if recipe == "mxfp4":
+            self.k_scale = mq.block_scale_storage(
+                self.q_data,
+                1,
+                SL,
+                H,
+                4,
+                mq.MHA_V4_KV_TILE_ROWS,
+                lookahead_rows=mq.MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
+                extra=mq.MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
+            )
+        self._no_mean = torch.empty(0, dtype=torch.float32, device=dev)
+
+    def quantize(self, q, k, v, softmax_scale, region, valid=None):
+        """q, k, v: bf16 [1, SL, H, 128] contiguous -> (Q, Q scales); K/V go to `region`."""
+        self.quantize_kv(k, v, region)
+        return self.quantize_q(q, softmax_scale)
+
+    def quantize_q(self, q, softmax_scale):
+        """q: bf16 [1, SL, H, 128] contiguous -> (Q, Q scales) [1, SL, H, *]."""
+        mult = self.mq.mha_v4_q_multiplier(softmax_scale)
+        quant = (
+            self.mq.rotate_activation_mxfp4_quant
+            if self.recipe == "mxfp4"
+            else self.mq.rotate_activation_mxfp6_quant
+        )
+        quant(self.q_data, self.q_scale, q, mult)
+        return self.q_data, self.q_scale
+
+    def quantize_kv(self, k, v, region):
+        """k, v: bf16 [1, SL, H, 128] contiguous -> the send regions of `region` (a
+        name -> uint8 view lookup), except MXFP4's head-major K scales (stage_k_scale).
+        """
+        mq, H = self.mq, self.H
+        k_send, v_send, vs_send = region("k_send"), region("v_send"), region("vs_send")
+        if self.recipe == "mxfp4":
+            mq.rotate_activation_mxfp4_quant_k(k_send, self.k_scale, k, self._no_mean)
+            mq._quantize_v_mxfp4_fp6_p_hip(
+                v_send[: H * self.own["v"] + mq.MHA_V4_MXFP4_V_BUFFER_SLACK_BYTES],
+                vs_send[: H * self.own["vs"]],
+                v,
+            )
+        else:
+            mq.rotate_activation_mxfp6_quant_k(
+                k_send, self._k_scale_tok, k, self._no_mean
+            )
+            mq._quantize_v_mxfp6_fp6_p_hip(v_send, vs_send[: H * self.own["vs"]], v)
+
+    def stage_k_scale(self, region):
+        """Copy MXFP4's token-major K scales head-major into the send region."""
+        if self.recipe == "mxfp4":
+            region("ks_send")[: self.H * self.SL * 4].view(self.H, self.SL, 4).copy_(
+                self.k_scale[0].permute(1, 0, 2)
+            )
+
+    stage = stage_k_scale
+
+    def _kv(self, region, side, tokens):
+        """(K, K scales or None, V, V scales) views of the send or receive regions."""
+        H, T = self.H, tokens // self._TILE
+        k_head, v_head = T * self.own["k"] // self.T, T * self.own["v"] // self.T
+        k = torch.as_strided(
+            region(f"k_{side}"),
+            (1, tokens, H, self.k_row),
+            (H * k_head, self.k_row, k_head, 1),
+        )
+        v = torch.as_strided(
+            region(f"v_{side}"),
+            (1, tokens, H, 128),
+            (H * v_head, self.v_row, v_head, 1),
+        )
+        vs = region(f"vs_{side}")[: H * T * 512].view(1, H, T * 512)
+        ks = None
+        if self.recipe == "mxfp4":
+            ks = torch.as_strided(
+                region(f"ks_{side}"),
+                (1, tokens, H, 4),
+                (H * tokens * 4, 4, tokens * 4, 1),
+            )
+        return k, ks, v, vs
+
+    def own_kv(self, region):
+        """The own chunk for the stock row, which reads MXFP4 K scales token-major."""
+        k, _, v, vs = self._kv(region, "send", self.SL)
+        return k, (self.k_scale if self.recipe == "mxfp4" else None), v, vs
+
+    def remote_kv(self, region):
+        return self._kv(region, "recv", self.n * self.SL)
+
+
+class _StagedOperands(_Operands):
+    """The operands of a recipe with plain one-byte K and V (fp8, i8fp8, mxfp8) as the fused
+    gather moves them.
+
+    The quantizers write token-major scratch, which the stock row reads for the own chunk, and
+    the side stream copies each part head-major into the send regions: K, MXFP8's E8M0 K
+    scales and V. A per-tensor scale has to be the same on every rank whose chunks one launch
+    reads, so each call all-reduces the local amaxes over the group: of Q, K and V for fp8
+    (Hadamard-rotated Q and K, as aiter's FP8 recipe) and i8fp8, of V alone for mxfp8, whose
+    Q and K scales are per token and stay local. Every rank then derives the same scales, and
+    no per-tensor scale travels.
+    """
+
+    _SLACK = 256
+    q_row = 128
+
+    def __init__(self, recipe, heads, local_seq, ranks, group):
+        from aiter.ops import mha_v4_quant as mq
+
+        self.recipe, self.mq, self.group = recipe, mq, group
+        self.H, self.SL, self.n = heads, local_seq, ranks - 1
+        self.scale_travels = recipe == "mxfp8"
+        self.parts = [("k", local_seq * 128, self._SLACK)]
+        if self.scale_travels:
+            self.parts.append(("ks", local_seq * 4, self._SLACK))
+        self.parts.append(("v", local_seq * 128, self._SLACK))
+        self._own = None
+
+    def _amax(self, x, valid=None):
+        """The amax of the first `valid` tokens of x (default: all)."""
+        mq = self.mq
+        x = x[:, :valid]
+        blocks = triton.cdiv(x.numel(), mq.MHA_V4_PER_TENSOR_BLOCK_SIZE)
+        partial = x.new_empty((blocks,), dtype=torch.float32)
+        mq.mha_v4_per_tensor_amax_kernel[(blocks,)](
+            x,
+            partial,
+            x.numel(),
+            BLOCK_SIZE=mq.MHA_V4_PER_TENSOR_BLOCK_SIZE,
+            num_warps=8,
+        )
+        return partial.amax()
+
+    def _rotated(self, x, valid):
+        """(x Hadamard-rotated per 128-element row, the amax of its first `valid` tokens)."""
+        mq = self.mq
+        out = torch.empty_like(x)
+        if valid < x.shape[1]:
+            mq.rotate_activation_hd128(out, x)
+            return out, self._amax(out, valid)
+        rows = x.numel() // 128
+        partial = x.new_empty(
+            (triton.cdiv(rows, mq.MHA_V4_ROTATE_ROWS_PER_BLOCK),), dtype=torch.float32
+        )
+        mq.rotate_activation_hd128(out, x, None, partial)
+        return out, partial.amax()
+
+    def quantize(self, q, k, v, softmax_scale, region, valid=None):
+        """q, k, v: bf16 [1, SL, H, 128] contiguous -> (Q, Q scale or scales). Collective.
+        The amaxes cover the first `valid` tokens (default: all), so padding sets no scale.
+        """
+        mq, fp8 = self.mq, dtypes.fp8
+        fp8_max = torch.finfo(fp8).max
+        valid = self.SL if valid is None else valid
+        if self.recipe == "mxfp8":
+            q8, qs = mq.quantize_mxfp8_q(q, mq.mha_v4_q_multiplier(softmax_scale))
+            k8, ks = mq.quantize_mxfp8_k(k)
+            amax = self._amax(v, valid).view(1)
+        else:
+            if self.recipe == "fp8":
+                (q, qa), (k, ka) = self._rotated(q, valid), self._rotated(k, valid)
+            else:
+                qa, ka = self._amax(q, valid), self._amax(k, valid)
+            amax = torch.stack((qa, ka, self._amax(v, valid)))
+        dist.all_reduce(amax, op=dist.ReduceOp.MAX, group=self.group)
+        if self.recipe != "mxfp8":
+            dt, top = (fp8, fp8_max) if self.recipe == "fp8" else (torch.int8, 127.0)
+            q8, qs = mq._quantize_per_tensor(q, dt, top, 1.0, amax[0:1])
+            k8, ks = mq._quantize_per_tensor(k, dt, top, 1.0, amax[1:2])
+        v8, vs = mq._quantize_per_tensor(v, fp8, fp8_max, 1.0, amax[-1:])
+        self._own = (k8, ks, v8, vs)
+        return q8, qs
+
+    def stage(self, region):
+        k8, ks, v8, _ = self._own
+        side = torch.cuda.current_stream()
+        for name, x in (("k", k8), ("ks", ks), ("v", v8)):
+            if name == "ks" and not self.scale_travels:
+                continue
+            row = x.shape[-1]
+            copy_heads(
+                region(f"{name}_send")[: self.H * self.SL * row].view(
+                    self.H, self.SL, row
+                ),
+                _bytes(x)[0].transpose(0, 1),
+            )
+            x.record_stream(side)
+
+    def own_kv(self, region):
+        return self._own
+
+    def remote_kv(self, region):
+        _, ks, _, vs = self._own
+        H, tokens = self.H, self.n * self.SL
+
+        def view(name, row):
+            return torch.as_strided(
+                region(f"{name}_recv"),
+                (1, tokens, H, row),
+                (H * tokens * row, row, tokens * row, 1),
+            )
+
+        return (
+            view("k", 128),
+            (view("ks", 4) if self.scale_travels else ks),
+            view("v", 128),
+            vs,
         )
 
 
@@ -379,8 +750,14 @@ class FusedGatherAttention:
         more hosts.
     cross_transport: "sdma" or "rdma" for the Q group's puts between nodes. Default:
         AITER_FUSED_GATHER_CROSS, else SDMA when the Q group shares a host and RDMA otherwise.
+    recipe: "bf16", or a recipe of aiter's MHA v4 to quantize Q, K and V per call and move
+        them quantized; the inputs stay bf16. "mxfp6" / "mxfp4": Hadamard-rotated Q and K,
+        E8M0 scales per 32 elements; local_seq must be a multiple of 128. "mxfp8": the same
+        for Q and K, FP8 V with a per-tensor scale. "fp8": rotated Q and K, all FP8 with
+        per-tensor scales. "i8fp8": INT8 Q and K, FP8 V, per-tensor scales. The per-tensor
+        scales come from an all-reduce of the amaxes over the group in each call.
 
-    Limits: gfx950, bf16, head_dim 128, no causal mask. The SDMA puts need MORI_ENABLE_SDMA=1
+    Limits: gfx950, head_dim 128, no causal mask. The SDMA puts need MORI_ENABLE_SDMA=1
     and HSA_ENABLE_IPC_MODE_LEGACY=1; RDMA needs RDMA NICs.
     """
 
@@ -394,10 +771,14 @@ class FusedGatherAttention:
         node_size=None,
         cross_transport=None,
         dtype=torch.bfloat16,
+        recipe="bf16",
     ):
-        (base_co, base_sym, base_tile), (wait_co, wait_sym, wait_tile), nq = (
-            _code_objects(dtype, head_dim)
-        )
+        if dtype != torch.bfloat16:
+            raise ValueError(f"inputs must be bf16, not {dtype}")
+        if recipe not in _ROWS:
+            raise ValueError(f"recipe must be one of {sorted(_ROWS)}, not {recipe!r}")
+        self.recipe = recipe
+        base_row, wait_row, nq, puts = _code_objects(recipe, head_dim)
         if num_queues != nq:
             raise ValueError(
                 f"the ARRIVAL_WAIT build waits on {nq} queues, not {num_queues}"
@@ -423,23 +804,54 @@ class FusedGatherAttention:
             if cross not in ("sdma", "rdma"):
                 raise ValueError(f"cross_transport must be sdma or rdma, got {cross}")
             self.cross = cross
+        self.quant = None
+        if recipe in ("mxfp6", "mxfp4"):
+            self.quant = _MxOperands(
+                recipe,
+                heads,
+                local_seq,
+                node_size,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
+        elif recipe != "bf16":
+            self.quant = _StagedOperands(recipe, heads, local_seq, node_size, group)
         # One group at a time: MORI's bootstrap roots, set up at the same time on one host, can
         # pick the same port.
         for b in range(self.M):
             if self.M == 1 or b == self.node:
-                fr = self.fr = SdmaGather(
-                    heads,
-                    local_seq,
-                    head_dim=head_dim,
-                    num_queues=num_queues,
-                    group=kv_group,
-                    dtype=dtype,
-                    buffers=2,
-                )
+                if self.quant is None:
+                    fr = SdmaGather(
+                        heads,
+                        local_seq,
+                        head_dim=head_dim,
+                        num_queues=num_queues,
+                        group=kv_group,
+                        dtype=dtype,
+                        buffers=2,
+                    )
+                else:
+                    fr = SdmaPieceGather(
+                        heads,
+                        self.quant.regions(),
+                        self.quant.pieces,
+                        num_queues=num_queues,
+                        group=kv_group,
+                        buffers=2,
+                        name=f"{recipe}_h{heads}_s{local_seq}",
+                    )
+                    fr.SL, fr.S = local_seq, node_size * local_seq
+                self.fr = fr
             if self.M > 1:
                 dist.barrier(group=group)
-        self.base = _AsmFmha(base_co, base_sym, base_tile)
-        self.waitk = _AsmFmha(wait_co, wait_sym, wait_tile, arrival=True)
+        if fr.puts_per_queue != puts * -(-heads // num_queues):
+            raise RuntimeError(
+                f"the gather puts {fr.puts_per_queue} times per queue but the ARRIVAL_WAIT "
+                f"build counts {puts} puts per head"
+            )
+        self.base = _AsmFmha(*base_row)
+        self.waitk = _AsmFmha(*wait_row)
+        self.head_dim = head_dim
+        self._seqlens = {}
         self.side = torch.cuda.Stream(priority=-1)
         if self.M == 1:
             self.o_part = torch.empty(
@@ -452,6 +864,11 @@ class FusedGatherAttention:
             self.l3 = [self.lse_part[j].unsqueeze(0) for j in range(2)]
             return
         Exchange = SdmaExchange if self.cross == "sdma" else RdmaExchange
+        q_parts = None
+        if self.quant is not None:
+            q_parts = (("q", self.quant.q_row, torch.uint8),)
+            if self.quant.scale_travels:
+                q_parts += (("qs", 4, torch.uint8),)
         for c in range(node_size):
             if c == local:
                 self.ex = Exchange(
@@ -460,6 +877,8 @@ class FusedGatherAttention:
                     head_dim=head_dim,
                     num_queues=num_queues,
                     group=q_group,
+                    q_parts=q_parts,
+                    puts=puts,
                 )
             dist.barrier(group=group)
         ex, n_rem = self.ex, self.M - 1
@@ -467,6 +886,9 @@ class FusedGatherAttention:
         self.l3 = [ex.all_lse[j].unsqueeze(0) for j in range(2)]
         # The visiting Q chunks, attended as one sequence, and its two partials.
         self.qr4 = _bshd(ex.q_recv)
+        self.qsr4 = None
+        if self.quant is not None and self.quant.scale_travels:
+            self.qsr4 = _bshd(ex.qs_recv)
         self.rq_o = torch.empty(
             2, heads, n_rem * local_seq, head_dim, dtype=dtype, device=fr.dev
         )
@@ -479,10 +901,12 @@ class FusedGatherAttention:
     def next_k(self):
         """The contiguous [H, R*SL, D] K buffer that the next call uses. Its slot 0 (tokens
         [0, SL) of every head) takes the local K when the caller writes it in place."""
+        if self.quant is not None:
+            raise ValueError(f"the {self.recipe} recipe quantizes K itself; pass k")
         return self.fr.k_recv
 
-    def _segments(self, valid_kv_len):
-        """(own chunk length, remote K/V views). Trailing padding lies in the group's last
+    def _ends(self, valid_kv_len):
+        """(own chunk end, remote segment end). Trailing padding lies in the group's last
         chunk, which is the own segment on the last rank and ends the remote segment on the
         rest of its node, so masking it is shortening that segment."""
         fr, SL = self.fr, self.fr.SL
@@ -494,12 +918,26 @@ class FusedGatherAttention:
         if self.M > 1 and self.node != self.M - 1:
             pad = 0
         last = fr.rank == fr.R - 1
-        own_end = SL - pad if last else SL
-        rem_end = fr.S if last else fr.S - pad
+        return (SL - pad if last else SL), (fr.S - SL if last else fr.S - SL - pad)
+
+    def _segments(self, valid_kv_len):
+        """(own chunk length, remote K/V views)."""
+        fr, SL = self.fr, self.fr.SL
+        own_end, rem_end = self._ends(valid_kv_len)
         return own_end, (
-            _bshd(fr.k_recv[:, SL:rem_end]),
-            _bshd(fr.v_recv[:, SL:rem_end]),
+            _bshd(fr.k_recv[:, SL : SL + rem_end]),
+            _bshd(fr.v_recv[:, SL : SL + rem_end]),
         )
+
+    def _key_lengths(self, end, full):
+        """None for a full segment, else an int32 [1] device tensor holding `end`."""
+        if end == full:
+            return None
+        if end not in self._seqlens:
+            self._seqlens[end] = torch.tensor(
+                [end], dtype=torch.int32, device=self.fr.dev
+            )
+        return self._seqlens[end]
 
     def __call__(
         self, q, k, v, out, softmax_scale=None, valid_kv_len=None, token_major=False
@@ -515,6 +953,12 @@ class FusedGatherAttention:
             after them must lie in the last rank's chunk.
         Returns out.
         """
+        if self.quant is not None:
+            if k is None:
+                raise ValueError(f"the {self.recipe} recipe quantizes K itself; pass k")
+            return self._call_quant(
+                q, k, v, out, softmax_scale, valid_kv_len, token_major
+            )
         fr = self.fr
         own_end, seg = self._segments(valid_kv_len)
         main = torch.cuda.current_stream()
@@ -578,6 +1022,107 @@ class FusedGatherAttention:
             o_target = ex.put_o()
         self.waitk(
             q4, *seg, self.o4[1], self.l3[1], softmax_scale=softmax_scale, **wait
+        )
+        out4 = out.unsqueeze(0) if token_major else _bshd(out)
+        if self.M > 1:
+            lse_merge(
+                _parts(ex.all_o),
+                ex.all_lse,
+                out4,
+                wait=(ex.wait_addrs, o_target, fr.err),
+            )
+        else:
+            lse_merge(_parts(self.o_part), self.lse_part, out4)
+        fr.flip()
+        return out
+
+    def _call_quant(self, q, k, v, out, softmax_scale, valid_kv_len, token_major):
+        """__call__ for a quantized recipe: quantize, then the same schedule, with padding
+        masked by per-launch key lengths, because MX scale images are laid out by the full
+        segment length."""
+        fr, ops, SL = self.fr, self.quant, self.fr.SL
+        if softmax_scale is None:
+            softmax_scale = 1.0 / math.sqrt(self.head_dim)
+        own_end, rem_end = self._ends(valid_kv_len)
+        own_len = self._key_lengths(own_end, SL)
+        rem_len = self._key_lengths(rem_end, fr.S - SL)
+        q4, q_scale = ops.quantize(
+            _bshd(q).contiguous(),
+            _bshd(k).contiguous(),
+            _bshd(v).contiguous(),
+            softmax_scale,
+            fr.region,
+            own_end,
+        )
+        main = torch.cuda.current_stream()
+        self.side.wait_stream(main)
+        before = fr.sig_base
+        with torch.cuda.stream(self.side):
+            if self.M > 1:
+                self.ex.q_send.copy_(_bytes(q4)[0].permute(1, 0, 2))
+                if ops.scale_travels:
+                    self.ex.qs_send.copy_(q_scale[0].permute(1, 0, 2))
+                q_base = self.ex.put_q()
+            ops.stage(fr.region)
+            fr.put()
+        k_own, ks_own, v_own, vs_own = ops.own_kv(fr.region)
+        k_rem, ks_rem, v_rem, vs_rem = ops.remote_kv(fr.region)
+        d = self.head_dim
+        own = {
+            "head_dim": d,
+            "k_scale": ks_own,
+            "v_scale": vs_own,
+            "seqlens_k": own_len,
+        }
+        rem = {
+            "head_dim": d,
+            "k_scale": ks_rem,
+            "v_scale": vs_rem,
+            "seqlens_k": rem_len,
+        }
+        wait = {
+            "wait_addrs": fr.wait_addrs,
+            "wait_base": before,
+            "wait_peers": fr.R - 1,
+            "wait_err": fr.err,
+        }
+        self.base(q4, k_own, v_own, self.o4[0], self.l3[0], q_scale=q_scale, **own)
+        main.wait_stream(self.side)
+        if self.M > 1:
+            ex = self.ex
+            visiting_scale = self.qsr4 if ops.scale_travels else q_scale
+            self.waitk(
+                self.qr4,
+                k_own,
+                v_own,
+                self.ro4[0],
+                self.rl3[0],
+                q_scale=visiting_scale,
+                wait_addrs=ex.wait_addrs,
+                wait_base=q_base,
+                wait_peers=self.M - 1,
+                wait_err=fr.err,
+                **own,
+            )
+            self.waitk(
+                self.qr4,
+                k_rem,
+                v_rem,
+                self.ro4[1],
+                self.rl3[1],
+                q_scale=visiting_scale,
+                **rem,
+                **wait,
+            )
+            lse_merge(
+                _parts(self.rq_o),
+                self.rq_lse,
+                _bshd(ex.send_o),
+                ex.send_lse.unsqueeze(0),
+            )
+            o_target = ex.put_o()
+        self.waitk(
+            q4, k_rem, v_rem, self.o4[1], self.l3[1], q_scale=q_scale, **rem, **wait
         )
         out4 = out.unsqueeze(0) if token_major else _bshd(out)
         if self.M > 1:

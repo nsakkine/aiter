@@ -3,11 +3,14 @@
 
 """Eight ranks: FusedGatherAttention against SDPA over the all-gathered K/V.
 
-One row per (grid, sequence, heads, padding). Each row runs back-to-back calls with fresh inputs, given
-as strided [H, SL, D] views of [1, SL, H, D] tensors. Odd calls write K into `next_k()` and take
-a token-major output. Each output is then checked against SDPA, and the call is timed.
+One row per (recipe, grid, sequence, heads, padding). Each row runs back-to-back calls with fresh
+inputs, given as strided [H, SL, D] views of [1, SL, H, D] tensors. Odd calls take a token-major
+output, and with bf16 write K into `next_k()`. Each output is then checked against SDPA, a
+quantized recipe's also against aiter's MHA v4 row over the whole gathered sequence quantized
+the same way (per-tensor scales from the amax over all ranks), and the call is timed.
 
     python op_tests/multigpu_tests/test_fused_gather_attention.py [--seq 75600] [--node-size 8 4 2]
+        [--recipes bf16 fp8 i8fp8 mxfp8 mxfp6 mxfp4]
 """
 
 import argparse
@@ -24,6 +27,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.fused_gather_attention import FusedGatherAttention
 
 HEAD_DIM = 128
+RECIPES = ["bf16", "fp8", "i8fp8", "mxfp8", "mxfp6", "mxfp4"]
 
 
 def _inputs(gen, seq_local, heads, garbage_from=None):
@@ -62,6 +66,120 @@ def _reference(q, k, v, world, valid):
     return out[0]
 
 
+def _gather(t, world):
+    out = torch.empty((world,) + tuple(t.shape), dtype=t.dtype, device="cuda")
+    dist.all_gather_into_tensor(out, t.contiguous())
+    return out.transpose(0, 1).reshape(1, -1, *t.shape[2:])
+
+
+def _per_tensor(x, dtype, top, valid=None, group_wide=False):
+    """x quantized to one scale from the amax of its first `valid` tokens (over all ranks
+    with group_wide), as padding sets no scale."""
+    from aiter.ops import mha_v4_quant as mq
+
+    amax = x[:, :valid].abs().amax().float().view(1)
+    if group_wide:
+        dist.all_reduce(amax, op=dist.ReduceOp.MAX)
+    return mq._quantize_per_tensor(x, dtype, top, 1.0, amax)
+
+
+def _rotated(x):
+    from aiter.ops import mha_v4_quant as mq
+
+    out = torch.empty_like(x)
+    mq.rotate_activation_hd128(out, x)
+    return out
+
+
+def _quant_reference(recipe, q, k, v, world, valid):
+    """aiter's stock row of the recipe over the whole gathered sequence: [H, SL, D]."""
+    from aiter import dtypes
+    from aiter.ops import mha_v4_quant as mq
+    from aiter.ops.mha_v4 import (
+        AttentionFormat,
+        AttentionPack,
+        AttentionScaleMode,
+        mha_v4_packed,
+    )
+
+    k_all, v_all = _gather(k, world), _gather(v, world)
+    S, H = k_all.shape[1], k_all.shape[2]
+    mult = mq.mha_v4_q_multiplier(HEAD_DIM**-0.5)
+    seqlens = torch.tensor([valid or S], dtype=torch.int32, device="cuda")
+    fp8, fp8_max = dtypes.fp8, torch.finfo(dtypes.fp8).max
+    if recipe in ("fp8", "i8fp8", "mxfp8"):
+        if recipe == "mxfp8":
+            q8, qs = mq.quantize_mxfp8_q(q.contiguous(), mult)
+            k8, ks = mq.quantize_mxfp8_k(k_all)
+            fmts = (AttentionFormat.FP8,) * 3
+            modes = (AttentionScaleMode.E8M0_PER_1X32,) * 2
+        else:
+            if recipe == "fp8":
+                qq, kk, dt, top = (
+                    _rotated(q.contiguous()),
+                    _rotated(k_all),
+                    fp8,
+                    fp8_max,
+                )
+                fmts = (AttentionFormat.FP8,) * 3
+            else:
+                qq, kk, dt, top = q.contiguous(), k_all, torch.int8, 127.0
+                fmts = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8)
+            q_valid = valid - (world - 1) * q.shape[1] if valid else None
+            if q_valid is not None and dist.get_rank() != world - 1:
+                q_valid = None
+            q8, qs = _per_tensor(qq, dt, top, q_valid, group_wide=True)
+            k8, ks = _per_tensor(kk, dt, top, valid)
+            modes = (AttentionScaleMode.F32_PER_TENSOR,) * 2
+        v8, vs = _per_tensor(v_all, fp8, fp8_max, valid)
+        out = mha_v4_packed(
+            q8,
+            k8,
+            v8,
+            qs,
+            ks,
+            vs,
+            *fmts,
+            *modes,
+            AttentionScaleMode.F32_PER_TENSOR,
+            softmax_scale=HEAD_DIM**-0.5,
+            seqlens_k=seqlens,
+        )
+        return out[0].transpose(0, 1)
+    if recipe == "mxfp4":
+        fmt = AttentionFormat.MXFP4
+        q4, qs = mq.quantize_mxfp4_q(q.contiguous(), mult)
+        k_raw, ks = mq.quantize_mxfp4_k(k_all)
+        v_raw, vs = mq.quantize_v_mxfp4_fp6_p(v_all)
+        k_q, v_q = mq.mxfp4_k_view(k_raw, ks), mq.mxfp4_v_view(v_raw, vs, S)
+    else:
+        fmt = AttentionFormat.MXFP6
+        q4, qs = mq.quantize_mxfp6_q(q.contiguous(), mult)
+        k_raw, ks_raw = mq.quantize_mxfp6_k(k_all)
+        k_q, ks = mq.mxfp6_k_view(k_raw, ks_raw, 1, S, H)
+        v_q, vs = mq.quantize_v_mxfp6_fp6_p(v_all)
+    out = mha_v4_packed(
+        q4,
+        k_q,
+        v_q,
+        qs,
+        ks,
+        vs,
+        fmt,
+        fmt,
+        fmt,
+        *(AttentionScaleMode.E8M0_PER_1X32,) * 3,
+        v_pack=AttentionPack.V_FOR_FP6_P,
+        softmax_scale=HEAD_DIM**-0.5,
+        seqlens_k=seqlens,
+    )
+    return out[0].transpose(0, 1)
+
+
+def _cos(a, b):
+    return F.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+
+
 def _ms_per_call(fn, iters, warmup=3):
     for _ in range(warmup):
         fn()
@@ -96,9 +214,14 @@ def worker(rank, world, case, calls, iters, results):
         "nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank)
     )
     try:
-        seq, heads, node_size, pad = case
+        recipe, seq, heads, node_size, pad = case
         seq_local = seq // world
         valid = seq - pad if pad else None
+        if recipe in ("mxfp6", "mxfp4"):
+            _expect_value_error(
+                lambda: FusedGatherAttention(heads, 100, recipe=recipe),
+                "multiple of 128",
+            )
         _expect_value_error(
             lambda: FusedGatherAttention(heads, seq_local, num_queues=4), "queues"
         )
@@ -109,7 +232,7 @@ def worker(rank, world, case, calls, iters, results):
         _expect_value_error(
             lambda: FusedGatherAttention(heads, seq_local, node_size=1), "at least 2"
         )
-        op = FusedGatherAttention(heads, seq_local, node_size=node_size)
+        op = FusedGatherAttention(heads, seq_local, node_size=node_size, recipe=recipe)
         if valid is not None:
             _expect_value_error(
                 lambda: op(*([torch.empty(0)] * 4), valid_kv_len=seq - seq_local),
@@ -135,10 +258,12 @@ def worker(rank, world, case, calls, iters, results):
             qh, kh, vh = (t[0].transpose(0, 1) for t in (q, k, v))
             if i % 2 == 0:
                 return op(qh, kh, vh, out, valid_kv_len=valid)
-            op.next_k()[:, :seq_local].copy_(kh)
+            if recipe == "bf16":
+                op.next_k()[:, :seq_local].copy_(kh)
+                kh = None
             op(
                 qh,
-                None,
+                kh,
                 vh,
                 out.view(seq_local, heads, HEAD_DIM),
                 valid_kv_len=valid,
@@ -152,20 +277,31 @@ def worker(rank, world, case, calls, iters, results):
         torch.cuda.synchronize()
         assert not op.timed_out(), "an arrival wait timed out"
 
-        cos_min, diff_max = 1.0, 0.0
+        # A quantized recipe must be as accurate as aiter's row over the whole sequence, whose
+        # own error against SDPA is the format's (about 0.002 for MXFP6 and 0.02 for MXFP4 in
+        # cosine on Gaussian inputs), and close to it: both approximate the softmax of the same
+        # quantized scores, the fused one in per-segment parts merged by LSE.
+        cos_min, diff_max, qcos_min, rcos_min = 1.0, 0.0, 1.0, 1.0
         for (q, k, v), out in zip(sets, outs):
             ref = _reference(q, k, v, world, valid)
-            cos_min = min(
-                cos_min,
-                F.cosine_similarity(
-                    out.float().flatten(), ref.float().flatten(), dim=0
-                ).item(),
-            )
+            cos_min = min(cos_min, _cos(out, ref))
             diff_max = max(diff_max, (out.float() - ref.float()).abs().max().item())
-        stats = torch.tensor([cos_min, -diff_max], device="cuda")
+            if recipe != "bf16":
+                qref = _quant_reference(recipe, q, k, v, world, valid)
+                qcos_min = min(qcos_min, _cos(out, qref))
+                rcos_min = min(rcos_min, _cos(qref, ref))
+        stats = torch.tensor([cos_min, -diff_max, qcos_min, rcos_min], device="cuda")
         dist.all_reduce(stats, op=dist.ReduceOp.MIN)
-        cos_min, diff_max = stats[0].item(), -stats[1].item()
-        assert cos_min > 0.9999 and diff_max < 0.02, (cos_min, diff_max)
+        cos_min, diff_max, qcos_min, rcos_min = (x.item() for x in stats)
+        diff_max = -diff_max
+        if recipe == "bf16":
+            assert cos_min > 0.9999 and diff_max < 0.02, (cos_min, diff_max)
+        else:
+            assert cos_min > rcos_min - 0.002 and qcos_min > 0.995, (
+                cos_min,
+                rcos_min,
+                qcos_min,
+            )
 
         q, k, v = (t[0].transpose(0, 1) for t in sets[0])
         ms = _ms_per_call(lambda: op(q, k, v, outs[0], valid_kv_len=valid), iters)
@@ -174,6 +310,7 @@ def worker(rank, world, case, calls, iters, results):
         if rank == 0:
             results.put(
                 {
+                    "recipe": recipe,
                     "nodes": world // node_size,
                     "node_size": node_size,
                     "seq": seq,
@@ -181,6 +318,8 @@ def worker(rank, world, case, calls, iters, results):
                     "valid": valid or seq,
                     "cos_min": cos_min,
                     "max_diff": diff_max,
+                    "aiter_cos": rcos_min if recipe != "bf16" else float("nan"),
+                    "cos_vs_aiter": qcos_min if recipe != "bf16" else float("nan"),
                     "ms": ms,
                 }
             )
@@ -213,6 +352,12 @@ def main():
         default=100,
         help="padding tokens for the extra padded row (0: none)",
     )
+    parser.add_argument(
+        "--recipes",
+        nargs="+",
+        default=RECIPES,
+        choices=RECIPES,
+    )
     parser.add_argument("--calls", type=int, default=6)
     parser.add_argument("--iters", type=int, default=20)
     args = parser.parse_args()
@@ -227,13 +372,21 @@ def main():
     os.environ.setdefault("MORI_ENABLE_SDMA", "1")
     os.environ.setdefault("HSA_ENABLE_IPC_MODE_LEGACY", "1")
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    cases = [(args.seq, args.heads, n, 0) for n in args.node_size]
-    if args.pad:
-        cases.append((args.seq, args.heads, args.node_size[-1], args.pad))
-    if args.odd_heads:
-        cases.append(
-            (args.seq, args.odd_heads, args.node_size[1 % len(args.node_size)], 0)
-        )
+    cases = []
+    for recipe in args.recipes:
+        cases += [(recipe, args.seq, args.heads, n, 0) for n in args.node_size]
+        if args.pad:
+            cases.append((recipe, args.seq, args.heads, args.node_size[-1], args.pad))
+        if args.odd_heads:
+            cases.append(
+                (
+                    recipe,
+                    args.seq,
+                    args.odd_heads,
+                    args.node_size[1 % len(args.node_size)],
+                    0,
+                )
+            )
     results = get_context("spawn").SimpleQueue()
     rows = []
     for index, case in enumerate(cases):
