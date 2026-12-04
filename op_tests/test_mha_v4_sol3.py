@@ -5,12 +5,13 @@
 
 The emulation computes, per work item, the softmax over its Full blocks and selected keys plus
 one pooled column per other block, weighted by that block's remaining keys, from the tensors
-sol3_prepare() returned. FP8 and MXFP6 are held to the error their dense MHA v4 rows make against
-BF16 on the same operands, since their quantization dominates. Run as a script:
+sol3_prepare() returned. FP8, MXFP8 and MXFP6 are held to the error their dense MHA v4 rows make
+against BF16 on the same operands, since their quantization dominates. Run as a script:
 python3 op_tests/test_mha_v4_sol3.py
 """
 
 import math
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -35,7 +36,31 @@ from aiter.ops.triton.attention.sol3_route import sol3_prepare
 BF16 = AttentionFormat.BF16
 FP8 = AttentionFormat.FP8_E4M3
 MXFP6 = AttentionFormat.MXFP6
-QUANTIZED = (FP8, MXFP6)
+
+
+class Recipe(NamedTuple):
+    name: str
+    fmt: AttentionFormat
+    # None takes the format's canonical scale modes.
+    scale_modes: Optional[tuple[AttentionScaleMode, ...]] = None  # noqa: UP045
+
+    @property
+    def modes(self) -> dict:
+        """The scale-mode keyword arguments of mha_v4 and mha_v4_sol3."""
+        if self.scale_modes is None:
+            return {}
+        return dict(
+            zip(("q_scale_mode", "k_scale_mode", "v_scale_mode"), self.scale_modes)
+        )
+
+
+E8M0 = AttentionScaleMode.E8M0_PER_1X32
+BF16_RECIPE = Recipe("BF16", BF16)
+QUANTIZED = (
+    Recipe("FP8", FP8),
+    Recipe("MXFP8", FP8, (E8M0, E8M0, AttentionScaleMode.F32_PER_TENSOR)),
+    Recipe("MXFP6", MXFP6),
+)
 CASES = [
     # (batch, seqlen_q, seqlen_k, heads_q, heads_kv)
     (1, 4096, 4096, 2, 2),
@@ -152,25 +177,32 @@ def test_case(case, seed):
     )
 
 
-def _plan_tile(fmt):
+def _plan_tile(recipe):
+    fmt = recipe.fmt
     v_pack = AttentionPack.V_FOR_FP6_P if fmt == MXFP6 else AttentionPack.DEFAULT
+    modes = recipe.scale_modes or scale_modes_for_formats(fmt, fmt, fmt)
     return mha_v4_block_tile(
-        mha_v4_operands(fmt, fmt, fmt, *scale_modes_for_formats(fmt, fmt, fmt), v_pack),
-        MHA_V4_SOL3_MODE,
+        mha_v4_operands(fmt, fmt, fmt, *modes, v_pack), MHA_V4_SOL3_MODE
     )
 
 
-def _dense_floor(fmt, q, k, v):
-    return rel(mha_v4(q, k, v, fmt, fmt, fmt), mha_v4(q, k, v, BF16, BF16, BF16))
+def _dense_floor(recipe, q, k, v):
+    fmt = recipe.fmt
+    return rel(
+        mha_v4(q, k, v, fmt, fmt, fmt, **recipe.modes),
+        mha_v4(q, k, v, BF16, BF16, BF16),
+    )
 
 
-def test_case_quantized(fmt, case, seed):
+def test_case_quantized(recipe, case, seed):
     q, k, v = operands(*case, seed=seed)
-    tile = _plan_tile(fmt)
+    tile = _plan_tile(recipe)
     plan = sol3_prepare(q, k, v, BLOCK_M=tile[0], BLOCK_N=tile[1])
-    out, lse = mha_v4_sol3(q, k, v, return_lse=True, qkv_format=fmt)
+    sol3 = dict(qkv_format=recipe.fmt, **recipe.modes)
+    name = recipe.name
+    out, lse = mha_v4_sol3(q, k, v, return_lse=True, **sol3)
     ref, ref_lse = emulate(q, k, v, plan, tile)
-    floor = _dense_floor(fmt, q, k, v)
+    floor = _dense_floor(recipe, q, k, v)
     cos = (
         torch.nn.functional.cosine_similarity(
             out.float().flatten(0, 2), ref.flatten(0, 2), dim=1
@@ -181,39 +213,41 @@ def test_case_quantized(fmt, case, seed):
     err = rel(out, ref)
     tokens = plan["token_count"].float().mean().item()
     check(
-        f"{case} {fmt.name} vs emulation",
+        f"{case} {name} vs emulation",
         err < 1.25 * floor and cos > 0.98,
-        f"rel {err:.4f} (dense {fmt.name} {floor:.4f}) min-row-cos {cos:.4f}, "
+        f"rel {err:.4f} (dense {name} {floor:.4f}) min-row-cos {cos:.4f}, "
         f"{tokens:.0f} keys/item",
     )
     lse_err = (lse - ref_lse).abs().max().item()
-    check(f"{case} {fmt.name} lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
-    again = mha_v4_sol3(q, k, v, qkv_format=fmt)
-    check(f"{case} {fmt.name} repeat", torch.equal(again, out), "bitwise identical")
-    raster = mha_v4_sol3(q, k, v, qkv_format=fmt, sorted_dispatch=False)
+    check(f"{case} {name} lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
+    again = mha_v4_sol3(q, k, v, **sol3)
+    check(f"{case} {name} repeat", torch.equal(again, out), "bitwise identical")
+    raster = mha_v4_sol3(q, k, v, sorted_dispatch=False, **sol3)
     check(
-        f"{case} {fmt.name} raster dispatch",
+        f"{case} {name} raster dispatch",
         torch.equal(raster, out),
         "bitwise identical to sorted",
     )
 
 
-def test_rows_without_exact_blocks(fmt):
+def test_rows_without_exact_blocks(recipe):
     # No local band and an unreachable Full threshold leave every row only tokens and pooled
     # blocks, which the kernels reach through their no-exact-tile path.
     q, k, v = operands(1, 2048, 2048, 4, 2, seed=6)
-    tile = _plan_tile(fmt)
+    tile = _plan_tile(recipe)
     plan = sol3_prepare(
         q, k, v, beta1=1e9, BLOCK_M=tile[0], BLOCK_N=tile[1], local_band=False
     )
     assert not plan["full_mask"].any() and plan["token_count"].min() > 0
-    out = mha_v4_sol3(q, k, v, beta1=1e9, qkv_format=fmt, local_band=False)
+    out = mha_v4_sol3(
+        q, k, v, beta1=1e9, qkv_format=recipe.fmt, local_band=False, **recipe.modes
+    )
     ref, _ = emulate(q, k, v, plan, tile)
     err = rel(out, ref)
-    bound = 1.25 * _dense_floor(fmt, q, k, v) if fmt in QUANTIZED else 1e-2
+    bound = 1.25 * _dense_floor(recipe, q, k, v) if recipe in QUANTIZED else 1e-2
     tokens = plan["token_count"].float().mean().item()
     check(
-        f"{fmt.name} rows without exact blocks",
+        f"{recipe.name} rows without exact blocks",
         err < bound,
         f"rel {err:.4f} (bound {bound:.4f}), {tokens:.0f} keys/item",
     )
@@ -263,14 +297,15 @@ def test_fused_v_quantization(case, seed):
     )
 
 
-def test_compile(fmt=BF16):
+def test_compile(recipe=BF16_RECIPE):
     q, k, v = operands(2, 3000, 3000, 4, 2, seed=5)
-    eager = mha_v4_sol3(q, k, v, qkv_format=fmt)
+    sol3 = dict(qkv_format=recipe.fmt, **recipe.modes)
+    eager = mha_v4_sol3(q, k, v, **sol3)
     compiled = torch.compile(mha_v4_sol3, fullgraph=True, dynamic=False)(
-        q, k, v, qkv_format=fmt
+        q, k, v, **sol3
     )
     check(
-        f"{fmt.name} torch.compile fullgraph",
+        f"{recipe.name} torch.compile fullgraph",
         torch.equal(compiled, eager),
         "bitwise identical to eager",
     )
@@ -282,15 +317,15 @@ def main():
     test_force_all_is_dense()
     test_overflow_stays_close()
     test_compile()
-    for fmt in QUANTIZED:
+    for recipe in QUANTIZED:
         for i, case in enumerate(CASES):
-            test_case_quantized(fmt, case, seed=i)
+            test_case_quantized(recipe, case, seed=i)
     for i, case in enumerate(CASES):
         test_fused_v_quantization(case, seed=i)
-    for fmt in (BF16, *QUANTIZED):
-        test_rows_without_exact_blocks(fmt)
-    for fmt in QUANTIZED:
-        test_compile(fmt)
+    for recipe in (BF16_RECIPE, *QUANTIZED):
+        test_rows_without_exact_blocks(recipe)
+    for recipe in QUANTIZED:
+        test_compile(recipe)
     print("ALL PASSED")
 
 

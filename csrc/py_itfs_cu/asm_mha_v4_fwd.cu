@@ -650,6 +650,36 @@ void check_mxfp6_k_record_storage(const at::Tensor& packed, int64_t rows, const 
                 " are backed; pool it with sol_prepare() or pack it with quantize_mxfp6_k");
 }
 
+// A pooled K's E8M0 image, [batch, rows, key_heads, head_dim / 32] like K's own scales with the
+// key length replaced by the pooled height. Only num_kv_blocks rows carry meaning, but the height
+// may be padded up to a whole tile: some recipes read a full tile of scale bytes however short the
+// pooled image is, and an uninitialized E8M0 byte of 0xFF is 2^128, which reaches QK as inf before
+// the pooled column is masked out. Those have to pass a zero-padded image, so either height is
+// accepted.
+void check_pooled_k_scale(const at::Tensor& ks,
+                          const at::Tensor& q,
+                          int64_t batch,
+                          int64_t nhead_k,
+                          int64_t head_dim,
+                          int64_t kv_tiles,
+                          int64_t padded_rows)
+{
+    TORCH_CHECK(ks.is_cuda() && ks.device() == q.device(),
+                "mean_k_scale must be on the same GPU as Q");
+    TORCH_CHECK(ks.scalar_type() == at::ScalarType::Byte,
+                "mean_k_scale must be a uint8 E8M0 tensor");
+    TORCH_CHECK(ks.dim() == 4 && ks.size(0) == batch && ks.size(2) == nhead_k &&
+                    ks.size(3) == head_dim / kMxScaleBlockElements &&
+                    (ks.size(1) == kv_tiles || ks.size(1) == padded_rows),
+                "mean_k_scale must have shape [batch, rows, key_heads, 4] with rows either "
+                "num_kv_blocks (",
+                kv_tiles,
+                ") or that padded to a whole tile (",
+                padded_rows,
+                "), matching K's own scale image with key_length replaced by num_kv_blocks");
+    TORCH_CHECK(ks.stride(3) == 1, "mean_k_scale must have a contiguous last dimension");
+}
+
 // Every stride and extent below occupies a 32-bit kernarg slot. Truncating one would not fault; it
 // would silently address the wrong rows, so the launcher refuses the shape instead.
 uint32_t fit_u32(int64_t value, const char* name)
@@ -1986,27 +2016,13 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
                 v_scale_mode);
     if(k_needs_pooled_scale)
     {
-        const auto& ks = mean_k_scale.value();
-        TORCH_CHECK(ks.is_cuda() && ks.device() == q.device(),
-                    "mean_k_scale must be on the same GPU as Q");
-        TORCH_CHECK(ks.scalar_type() == at::ScalarType::Byte,
-                    "mean_k_scale must be a uint8 E8M0 tensor");
-        // Only num_kv_blocks rows carry meaning, but the height may be padded up to a whole tile.
-        // Some recipes read a full tile of scale bytes however short the pooled image is, and an
-        // uninitialized E8M0 byte of 0xFF is 2^128, which reaches QK as inf before the bitmap masks
-        // the column out. Those have to pass a zero-padded image, so accept either height.
-        const int64_t padded_rows = bitmap_groups * blocks_per_tile;
-        TORCH_CHECK(ks.dim() == 4 && ks.size(0) == shapes.batch &&
-                        ks.size(2) == shapes.nhead_k &&
-                        ks.size(3) == shapes.head_dim / kMxScaleBlockElements &&
-                        (ks.size(1) == kv_tiles || ks.size(1) == padded_rows),
-                    "mean_k_scale must have shape [batch, rows, key_heads, 4] with rows either "
-                    "num_kv_blocks (",
-                    kv_tiles,
-                    ") or that padded to a whole tile (",
-                    padded_rows,
-                    "), matching K's own scale image with key_length replaced by num_kv_blocks");
-        TORCH_CHECK(ks.stride(3) == 1, "mean_k_scale must have a contiguous last dimension");
+        check_pooled_k_scale(mean_k_scale.value(),
+                             q,
+                             shapes.batch,
+                             shapes.nhead_k,
+                             shapes.head_dim,
+                             kv_tiles,
+                             bitmap_groups * blocks_per_tile);
     }
     if(v_needs_pooled_scale)
     {
@@ -2272,7 +2288,8 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
                       int64_t sorted_dispatch,
                       const std::optional<at::Tensor>& mean_v_scale,
                       const std::optional<at::Tensor>& v_tok,
-                      const std::optional<at::Tensor>& v_tok_scale)
+                      const std::optional<at::Tensor>& v_tok_scale,
+                      const std::optional<at::Tensor>& mean_k_scale)
 {
     const MhaV4Recipe recipe{q_format,
                              k_format,
@@ -2294,13 +2311,15 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
 
     const auto arch = get_gpu_arch();
     const auto& cfg = find_config(arch, recipe, /*mode=*/4, shapes.head_dim, q_tile, kv_tile);
-    // A block-scaled K is supported where its pooled scales ride inline in mean_k (MXFP6); only
-    // the V-scale image needs a slot of its own.
-    const bool k_block_scaled = k_scale_mode == scale_mode_id(AttentionScaleMode::E8M0Per1x32);
+    // A block-scaled K takes its pooled scales in mean_k_scale's slot, as in Sol-Attn, except an
+    // MXFP6 K, whose packer keeps them inline in mean_k's tile records.
+    const bool k_block_scaled  = k_scale_mode == scale_mode_id(AttentionScaleMode::E8M0Per1x32);
+    const bool k_scales_inline = k_block_scaled && k_format == format_id(AttentionFormat::Fp6E2M3);
+    const bool k_needs_pooled_scale = k_block_scaled && !k_scales_inline;
     const bool v_block_scaled = v_scale_mode == scale_mode_id(AttentionScaleMode::E8M0Per1x32);
-    TORCH_CHECK(!k_block_scaled || k_format == format_id(AttentionFormat::Fp6E2M3),
-                "Sol^3 MHA v4 supports a block-scaled K only in MXFP6, whose pooled scales are "
-                "inline in mean_k");
+    TORCH_CHECK(mean_k_scale.has_value() == k_needs_pooled_scale,
+                "Sol^3 needs mean_k_scale exactly when K's scale mode is E8M0_PER_1X32 and K is "
+                "not MXFP6, whose pooled scales are inline in mean_k");
     TORCH_CHECK(mean_v_scale.has_value() == v_block_scaled,
                 "Sol^3 needs mean_v_scale exactly when V's scale mode is E8M0_PER_1X32");
     TORCH_CHECK(v_tok.has_value() == v_block_scaled && v_tok_scale.has_value() == v_block_scaled,
@@ -2379,9 +2398,19 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
                 "mean_k and mean_v must have shape [batch, num_kv_blocks, key_heads, head_dim]");
     TORCH_CHECK(mean_k.stride(3) == 1 && mean_v.stride(3) == 1,
                 "Sol^3 pooled tensors must have contiguous last dimensions");
-    if(k_block_scaled)
+    if(k_scales_inline)
     {
         check_mxfp6_k_record_storage(mean_k, remaining_ds, "mean_k");
+    }
+    if(k_needs_pooled_scale)
+    {
+        check_pooled_k_scale(mean_k_scale.value(),
+                             q,
+                             shapes.batch,
+                             shapes.nhead_k,
+                             shapes.head_dim,
+                             kv_tiles,
+                             remaining_ds);
     }
     TORCH_CHECK(block_remaining.scalar_type() == at::ScalarType::Byte &&
                     block_remaining.dim() == 2 &&
@@ -2479,6 +2508,14 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
     args.ptr_token_ids.value   = tokens.data_ptr();
     args.ptr_token_start.value = t_start.data_ptr();
     args.ptr_token_count.value = t_count.data_ptr();
+    if(k_needs_pooled_scale)
+    {
+        const auto& ks                = mean_k_scale.value();
+        sol.ptr_mean_k_scale.value    = ks.data_ptr();
+        sol.s_mean_k_scale_Seqs.value = byte_stride(ks, 1, "pooled K scale sequence stride");
+        sol.s_mean_k_scale_Hs.value   = byte_stride(ks, 2, "pooled K scale head stride");
+        sol.s_mean_k_scale_Bs.value   = byte_stride(ks, 0, "pooled K scale batch stride");
+    }
     if(v_block_scaled)
     {
         const auto& vt                = v_tok.value();
