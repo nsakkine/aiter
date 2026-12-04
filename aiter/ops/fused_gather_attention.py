@@ -434,15 +434,22 @@ class _QuantOperands:
 
     A per-tensor or per-channel scale has to be the same on every rank whose chunks one launch
     reads, so each call all-reduces the local amaxes over the group, and every rank derives the
-    same scales: they never travel. Q is quantized into scratch (the MX codecs fold
+    same scales: they never travel. A quantized K is smoothed first as aiter's MHA v4 does
+    (mha_v4._k_mean), less a per-head mean where the keys share a large component, with one mean
+    for the whole group (_k_mean), so every score of a query shifts by one constant and the
+    partial results merge unchanged. Q is quantized into scratch (the MX codecs fold
     sm_scale * log2(e) in, as the rows expect) and copied head-major into the Q exchange when
     the grid has more than one node, with its E8M0 scales if it has them.
     """
 
     _TILE = 128
     _SLACK = 256
+    # aiter's K smoothing: rows sampled over the whole sequence, and the gate on the mean's norm
+    # against the rows' RMS norm (mha_v4._K_SMOOTH_SAMPLE_ROWS / _K_SMOOTH_MIN_COMMON).
+    _SMOOTH_ROWS = 2048
+    _SMOOTH_MIN_COMMON = 0.85
 
-    def __init__(self, recipe, heads, local_seq, ranks, group, dev):
+    def __init__(self, recipe, heads, local_seq, ranks, world, group, dev):
         from aiter.ops import mha_v4_quant as mq
         from aiter.ops.triton.quant.mxfp6_fmha_pack import (
             FP6_K_BUFFER_SLACK_BYTES,
@@ -457,7 +464,7 @@ class _QuantOperands:
             )
         self.recipe, self.mq, self.group = recipe, mq, group
         H, SL = heads, local_seq
-        self.H, self.SL, self.n = H, SL, ranks - 1
+        self.H, self.SL, self.n, self.world = H, SL, ranks - 1, world
         T = SL // self._TILE
         self.q_row = _ROW_BYTES[qc]
         self.scale_travels = qc in ("mx8", "mx6", "mx4")
@@ -518,7 +525,6 @@ class _QuantOperands:
             self._k_scale_tok = torch.empty(
                 fp6_k_raw_buffer_sizes(1, SL, H)[1], dtype=torch.uint8, device=dev
             )
-        self._no_mean = torch.empty(0, dtype=torch.float32, device=dev)
         # Token-major [1, SL, H, row] tensors that stage() copies head-major, and the K and V
         # scales of the launches when they are not in the receive regions.
         self._staged, self._ks, self._vs = {}, None, None
@@ -561,19 +567,44 @@ class _QuantOperands:
         )
         return partial.amax().view(1)
 
-    def _rotated(self, x, valid):
-        """(x Hadamard-rotated per 128-element row, the amax of its first `valid` tokens)."""
+    def _rotated(self, x, valid, mean=None):
+        """(x less `mean`, Hadamard-rotated per 128-element row, the amax of its first `valid`
+        tokens)."""
         mq = self.mq
         out = torch.empty_like(x)
         if valid < x.shape[1]:
-            mq.rotate_activation_hd128(out, x)
+            mq.rotate_activation_hd128(out, x, mean)
             return out, self._amax(out, valid)
         rows = x.numel() // 128
         partial = x.new_empty(
             (triton.cdiv(rows, mq.MHA_V4_ROTATE_ROWS_PER_BLOCK),), dtype=torch.float32
         )
-        mq.rotate_activation_hd128(out, x, None, partial)
+        mq.rotate_activation_hd128(out, x, mean, partial)
         return out, partial.amax().view(1)
+
+    def _k_stats(self, k, valid):
+        """This rank's share of the K smoothing statistics: per head, the sum of the sampled
+        rows of its first `valid` tokens and of their squared norms, then the sample count.
+        """
+        stride = max(1, self.world * self.SL // self._SMOOTH_ROWS)
+        rows = k[0, :valid:stride].float()
+        return torch.cat(
+            (
+                rows.sum(0).flatten(),
+                rows.square().sum((0, 2)),
+                rows.new_full((1,), rows.shape[0]),
+            )
+        )
+
+    def _k_mean(self, stats):
+        """aiter's gated K smoothing mean [1, H, 128] from the group's summed _k_stats: per
+        head, the sample mean where its squared norm exceeds _SMOOTH_MIN_COMMON**2 times the
+        mean squared row norm, else zeros."""
+        H, count = self.H, stats[-1]
+        mean = (stats[: H * 128] / count).view(H, 128)
+        rms_sq = stats[H * 128 : H * 129] / count
+        keep = mean.square().sum(1) > self._SMOOTH_MIN_COMMON**2 * rms_sq
+        return (mean * keep[:, None]).unsqueeze(0)
 
     def _channel_amax(self, x, valid):
         """The per-channel amax [H * 128] of the first `valid` tokens of x, as quantize_v_fp8
@@ -630,18 +661,27 @@ class _QuantOperands:
     def quantize(self, q, k, v, softmax_scale, region, valid=None):
         """q, k, v: bf16 [1, SL, H, 128] contiguous -> (Q, Q scale or scales or None); K/V go
         to the send regions of `region` (a name -> uint8 view lookup) or to staging. Collective
-        when the recipe has per-tensor or per-channel scales, whose amaxes cover the first
-        `valid` tokens (default: all), so padding sets no scale."""
+        when K is quantized or a scale is agreed. The K mean and the amaxes cover the first
+        `valid` tokens (default: all), so padding sets neither."""
         mq, H = self.mq, self.H
         qc, kc, vc = self.codecs
         valid = self.SL if valid is None else valid
         mult = mq.mha_v4_q_multiplier(softmax_scale)
         out = {}
+        means = {}
+        if kc != "bf16":
+            stats = self._k_stats(k, valid)
+            dist.all_reduce(stats, group=self.group)
+            means["k"] = self._k_mean(stats)
+            if kc == "int8":
+                k = (k.float() - means["k"].unsqueeze(1)).to(k.dtype)
+                means["k"] = None
+        mean = means.get("k")
         # (operand, codec, input, local amax) of the scales that the group agrees on
         agreed = []
         for name, codec, x in (("q", qc, q), ("k", kc, k), ("v", vc, v)):
             if codec == "fp8r":
-                agreed.append((name, codec, *self._rotated(x, valid)))
+                agreed.append((name, codec, *self._rotated(x, valid, means.get(name))))
             elif codec in ("int8", "fp8"):
                 agreed.append((name, codec, x, self._amax(x, valid)))
             elif codec == "fp8c":
@@ -659,15 +699,13 @@ class _QuantOperands:
             quant(self.q_data, self.q_scale, q, mult)
             out["q"] = (self.q_data, self.q_scale)
         if kc == "mx8":
-            out["k"] = mq.quantize_mxfp8_k(k)
+            out["k"] = mq.quantize_mxfp8_k(k, mean)
         elif kc == "mx6":
             mq.rotate_activation_mxfp6_quant_k(
-                region("k_send"), self._k_scale_tok, k, self._no_mean
+                region("k_send"), self._k_scale_tok, k, mean
             )
         elif kc == "mx4":
-            mq.rotate_activation_mxfp4_quant_k(
-                region("k_send"), self.k_scale, k, self._no_mean
-            )
+            mq.rotate_activation_mxfp4_quant_k(region("k_send"), self.k_scale, k, mean)
             self._staged["ks"] = self.k_scale
         if vc in _TILED:
             quant = (
@@ -871,6 +909,7 @@ class FusedGatherAttention:
                 heads,
                 local_seq,
                 node_size,
+                world,
                 group,
                 torch.device("cuda", torch.cuda.current_device()),
             )
