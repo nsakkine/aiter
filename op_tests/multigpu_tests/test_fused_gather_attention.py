@@ -10,7 +10,7 @@ quantized recipe's also against aiter's MHA v4 row over the whole gathered seque
 the same way (per-tensor scales from the amax over all ranks), and the call is timed.
 
     python op_tests/multigpu_tests/test_fused_gather_attention.py [--seq 75600] [--node-size 8 4 2]
-        [--recipes bf16 fp8 i8fp8 mxfp8 mxfp6 mxfp4]
+        [--recipes bf16 fp8 i8fp8 mxfp8 mxfp6 mxfp4 bf16fp8 f8f6 f6f8 f6f4]
 """
 
 import argparse
@@ -24,10 +24,10 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.fused_gather_attention import FusedGatherAttention
+from aiter.ops.fused_gather_attention import _CODECS, _TILED, FusedGatherAttention
 
 HEAD_DIM = 128
-RECIPES = ["bf16", "fp8", "i8fp8", "mxfp8", "mxfp6", "mxfp4"]
+RECIPES = ["bf16", *_CODECS]
 
 
 def _inputs(gen, seq_local, heads, garbage_from=None):
@@ -83,6 +83,20 @@ def _per_tensor(x, dtype, top, valid=None, group_wide=False):
     return mq._quantize_per_tensor(x, dtype, top, 1.0, amax)
 
 
+def _per_channel(x, valid=None):
+    """x to FP8 with one scale per head and channel from the amax of its first `valid` tokens,
+    as quantize_v_fp8 derives it; the padding quantizes to zero."""
+    from aiter import dtypes
+
+    fp8 = dtypes.fp8
+    amax = x[:, :valid].abs().amax(dim=1).float()
+    scale = amax.clamp_min(1e-12) * (1.0 / torch.finfo(fp8).max)
+    out = (x.float() / scale[:, None]).to(fp8)
+    if valid:
+        out[:, valid:] = 0
+    return out, scale
+
+
 def _rotated(x):
     from aiter.ops import mha_v4_quant as mq
 
@@ -102,74 +116,77 @@ def _quant_reference(recipe, q, k, v, world, valid):
         mha_v4_packed,
     )
 
+    F, M = AttentionFormat, AttentionScaleMode
+
+    qc, kc, vc = _CODECS[recipe]
     k_all, v_all = _gather(k, world), _gather(v, world)
+    q = q.contiguous()
     S, H = k_all.shape[1], k_all.shape[2]
     mult = mq.mha_v4_q_multiplier(HEAD_DIM**-0.5)
     seqlens = torch.tensor([valid or S], dtype=torch.int32, device="cuda")
     fp8, fp8_max = dtypes.fp8, torch.finfo(dtypes.fp8).max
-    if recipe in ("fp8", "i8fp8", "mxfp8"):
-        if recipe == "mxfp8":
-            q8, qs = mq.quantize_mxfp8_q(q.contiguous(), mult)
-            k8, ks = mq.quantize_mxfp8_k(k_all)
-            fmts = (AttentionFormat.FP8,) * 3
-            modes = (AttentionScaleMode.E8M0_PER_1X32,) * 2
-        else:
-            if recipe == "fp8":
-                qq, kk, dt, top = (
-                    _rotated(q.contiguous()),
-                    _rotated(k_all),
-                    fp8,
-                    fp8_max,
-                )
-                fmts = (AttentionFormat.FP8,) * 3
-            else:
-                qq, kk, dt, top = q.contiguous(), k_all, torch.int8, 127.0
-                fmts = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8)
-            q_valid = valid - (world - 1) * q.shape[1] if valid else None
-            if q_valid is not None and dist.get_rank() != world - 1:
-                q_valid = None
-            q8, qs = _per_tensor(qq, dt, top, q_valid, group_wide=True)
-            k8, ks = _per_tensor(kk, dt, top, valid)
-            modes = (AttentionScaleMode.F32_PER_TENSOR,) * 2
-        v8, vs = _per_tensor(v_all, fp8, fp8_max, valid)
-        out = mha_v4_packed(
-            q8,
-            k8,
-            v8,
-            qs,
-            ks,
-            vs,
-            *fmts,
-            *modes,
-            AttentionScaleMode.F32_PER_TENSOR,
-            softmax_scale=HEAD_DIM**-0.5,
-            seqlens_k=seqlens,
-        )
-        return out[0].transpose(0, 1)
-    if recipe == "mxfp4":
-        fmt = AttentionFormat.MXFP4
-        q4, qs = mq.quantize_mxfp4_q(q.contiguous(), mult)
-        k_raw, ks = mq.quantize_mxfp4_k(k_all)
-        v_raw, vs = mq.quantize_v_mxfp4_fp6_p(v_all)
-        k_q, v_q = mq.mxfp4_k_view(k_raw, ks), mq.mxfp4_v_view(v_raw, vs, S)
+    # Q's per-tensor scale is the group's, from the valid tokens of every rank's chunk.
+    q_valid = valid - (world - 1) * q.shape[1] if valid else None
+    if q_valid is not None and dist.get_rank() != world - 1:
+        q_valid = None
+
+    def per_tensor(codec, x, n, group_wide=False):
+        if codec == "fp8r":
+            x = _rotated(x)
+        dt, top = (torch.int8, 127.0) if codec == "int8" else (fp8, fp8_max)
+        return _per_tensor(x, dt, top, n, group_wide)
+
+    if qc == "bf16":
+        qq, qs = q, q
+    elif qc in ("fp8r", "int8"):
+        qq, qs = per_tensor(qc, q, q_valid, group_wide=True)
     else:
-        fmt = AttentionFormat.MXFP6
-        q4, qs = mq.quantize_mxfp6_q(q.contiguous(), mult)
+        quant = {
+            "mx8": mq.quantize_mxfp8_q,
+            "mx6": mq.quantize_mxfp6_q,
+            "mx4": mq.quantize_mxfp4_q,
+        }[qc]
+        qq, qs = quant(q, mult)
+    if kc == "bf16":
+        kk, ks = k_all, k_all
+    elif kc in ("fp8r", "int8"):
+        kk, ks = per_tensor(kc, k_all, valid)
+    elif kc == "mx8":
+        kk, ks = mq.quantize_mxfp8_k(k_all)
+    elif kc == "mx6":
         k_raw, ks_raw = mq.quantize_mxfp6_k(k_all)
-        k_q, ks = mq.mxfp6_k_view(k_raw, ks_raw, 1, S, H)
-        v_q, vs = mq.quantize_v_mxfp6_fp6_p(v_all)
+        kk, ks = mq.mxfp6_k_view(k_raw, ks_raw, 1, S, H)
+    else:
+        k_raw, ks = mq.quantize_mxfp4_k(k_all)
+        kk = mq.mxfp4_k_view(k_raw, ks)
+    if vc == "fp8":
+        vv, vs = _per_tensor(v_all, fp8, fp8_max, valid)
+    elif vc == "fp8c":
+        vv, vs = _per_channel(v_all, valid)
+    elif vc == "mx6":
+        vv, vs = mq.quantize_v_mxfp6_fp6_p(v_all)
+    else:
+        v_raw, vs = mq.quantize_v_mxfp4_fp6_p(v_all)
+        vv = mq.mxfp4_v_view(v_raw, vs, S)
+    formats = {"bf16": F.BF16, "int8": F.INT8, "mx6": F.MXFP6, "mx4": F.MXFP4}
+    modes = {
+        "bf16": M.NONE,
+        "fp8r": M.F32_PER_TENSOR,
+        "int8": M.F32_PER_TENSOR,
+        "fp8": M.F32_PER_TENSOR,
+        "fp8c": M.F32_PER_CHANNEL,
+    }
+    codecs = (qc, kc, vc)
     out = mha_v4_packed(
-        q4,
-        k_q,
-        v_q,
+        qq,
+        kk,
+        vv,
         qs,
         ks,
         vs,
-        fmt,
-        fmt,
-        fmt,
-        *(AttentionScaleMode.E8M0_PER_1X32,) * 3,
-        v_pack=AttentionPack.V_FOR_FP6_P,
+        *(formats.get(c, F.FP8) for c in codecs),
+        *(modes.get(c, M.E8M0_PER_1X32) for c in codecs),
+        v_pack=AttentionPack.V_FOR_FP6_P if vc in _TILED else AttentionPack.DEFAULT,
         softmax_scale=HEAD_DIM**-0.5,
         seqlens_k=seqlens,
     )
@@ -217,7 +234,7 @@ def worker(rank, world, case, calls, iters, results):
         recipe, seq, heads, node_size, pad = case
         seq_local = seq // world
         valid = seq - pad if pad else None
-        if recipe in ("mxfp6", "mxfp4"):
+        if recipe != "bf16" and {*_CODECS[recipe][1:]} & {*_TILED}:
             _expect_value_error(
                 lambda: FusedGatherAttention(heads, 100, recipe=recipe),
                 "multiple of 128",
