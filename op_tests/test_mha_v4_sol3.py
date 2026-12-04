@@ -5,8 +5,8 @@
 
 The emulation computes, per work item, the softmax over its Full blocks and selected keys plus
 one pooled column per other block, weighted by that block's remaining keys, from the tensors
-sol3_prepare() returned. FP8, MXFP8 and MXFP6 are held to the error their dense MHA v4 rows make
-against BF16 on the same operands, since their quantization dominates. Run as a script:
+sol3_prepare() returned. FP8, MXFP8, MXFP6 and MXFP4 are held to the error their dense MHA v4
+rows make against BF16 on the same operands, since their quantization dominates. Run as a script:
 python3 op_tests/test_mha_v4_sol3.py
 """
 
@@ -36,6 +36,7 @@ from aiter.ops.triton.attention.sol3_route import sol3_prepare
 BF16 = AttentionFormat.BF16
 FP8 = AttentionFormat.FP8_E4M3
 MXFP6 = AttentionFormat.MXFP6
+MXFP4 = AttentionFormat.MXFP4
 
 
 class Recipe(NamedTuple):
@@ -60,6 +61,7 @@ QUANTIZED = (
     Recipe("FP8", FP8),
     Recipe("MXFP8", FP8, (E8M0, E8M0, AttentionScaleMode.F32_PER_TENSOR)),
     Recipe("MXFP6", MXFP6),
+    Recipe("MXFP4", MXFP4),
 )
 CASES = [
     # (batch, seqlen_q, seqlen_k, heads_q, heads_kv)
@@ -138,6 +140,16 @@ def rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
+def min_row_cos(a, b):
+    return (
+        torch.nn.functional.cosine_similarity(
+            a.float().flatten(0, 2), b.float().flatten(0, 2), dim=1
+        )
+        .min()
+        .item()
+    )
+
+
 def check(name, cond, detail):
     assert cond, f"{name}: {detail}"
     print(f"ok   {name}: {detail}", flush=True)
@@ -150,13 +162,7 @@ def test_case(case, seed):
     plan = sol3_prepare(q, k, v, BLOCK_M=tile[0], BLOCK_N=tile[1])
     out, lse = mha_v4_sol3(q, k, v, return_lse=True)
     ref, ref_lse = emulate(q, k, v, plan, tile)
-    cos = (
-        torch.nn.functional.cosine_similarity(
-            out.float().flatten(0, 2), ref.flatten(0, 2), dim=1
-        )
-        .min()
-        .item()
-    )
+    cos = min_row_cos(out, ref)
     density = plan["full_mask"].float().mean().item()
     tokens = plan["token_count"].float().mean().item()
     err = rel(out, ref)
@@ -179,7 +185,9 @@ def test_case(case, seed):
 
 def _plan_tile(recipe):
     fmt = recipe.fmt
-    v_pack = AttentionPack.V_FOR_FP6_P if fmt == MXFP6 else AttentionPack.DEFAULT
+    v_pack = (
+        AttentionPack.V_FOR_FP6_P if fmt in (MXFP6, MXFP4) else AttentionPack.DEFAULT
+    )
     modes = recipe.scale_modes or scale_modes_for_formats(fmt, fmt, fmt)
     return mha_v4_block_tile(
         mha_v4_operands(fmt, fmt, fmt, *modes, v_pack), MHA_V4_SOL3_MODE
@@ -187,10 +195,15 @@ def _plan_tile(recipe):
 
 
 def _dense_floor(recipe, q, k, v):
+    """The relative error, worst-row cosine and max-abs LSE error of the recipe's dense row
+    against BF16 dense."""
     fmt = recipe.fmt
-    return rel(
-        mha_v4(q, k, v, fmt, fmt, fmt, **recipe.modes),
-        mha_v4(q, k, v, BF16, BF16, BF16),
+    dense, dense_lse = mha_v4(q, k, v, fmt, fmt, fmt, return_lse=True, **recipe.modes)
+    ref, ref_lse = mha_v4(q, k, v, BF16, BF16, BF16, return_lse=True)
+    return (
+        rel(dense, ref),
+        min_row_cos(dense, ref),
+        (dense_lse - ref_lse).abs().max().item(),
     )
 
 
@@ -202,24 +215,25 @@ def test_case_quantized(recipe, case, seed):
     name = recipe.name
     out, lse = mha_v4_sol3(q, k, v, return_lse=True, **sol3)
     ref, ref_lse = emulate(q, k, v, plan, tile)
-    floor = _dense_floor(recipe, q, k, v)
-    cos = (
-        torch.nn.functional.cosine_similarity(
-            out.float().flatten(0, 2), ref.flatten(0, 2), dim=1
-        )
-        .min()
-        .item()
-    )
+    floor, dense_cos, dense_lse = _dense_floor(recipe, q, k, v)
+    # MXFP4's dense row is below 0.95 cosine and 0.1 LSE on some rows, so its bounds follow it.
+    cos_bound = min(0.98, 1 - 1.25 * (1 - dense_cos))
+    lse_bound = max(0.1, 1.25 * dense_lse)
+    cos = min_row_cos(out, ref)
     err = rel(out, ref)
     tokens = plan["token_count"].float().mean().item()
     check(
         f"{case} {name} vs emulation",
-        err < 1.25 * floor and cos > 0.98,
-        f"rel {err:.4f} (dense {name} {floor:.4f}) min-row-cos {cos:.4f}, "
-        f"{tokens:.0f} keys/item",
+        err < 1.25 * floor and cos > cos_bound,
+        f"rel {err:.4f} (dense {name} {floor:.4f}) min-row-cos {cos:.4f} "
+        f"(bound {cos_bound:.4f}), {tokens:.0f} keys/item",
     )
     lse_err = (lse - ref_lse).abs().max().item()
-    check(f"{case} {name} lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
+    check(
+        f"{case} {name} lse",
+        lse_err < lse_bound,
+        f"max abs {lse_err:.3f} (bound {lse_bound:.3f})",
+    )
     again = mha_v4_sol3(q, k, v, **sol3)
     check(f"{case} {name} repeat", torch.equal(again, out), "bitwise identical")
     raster = mha_v4_sol3(q, k, v, sorted_dispatch=False, **sol3)
@@ -244,7 +258,7 @@ def test_rows_without_exact_blocks(recipe):
     )
     ref, _ = emulate(q, k, v, plan, tile)
     err = rel(out, ref)
-    bound = 1.25 * _dense_floor(recipe, q, k, v) if recipe in QUANTIZED else 1e-2
+    bound = 1.25 * _dense_floor(recipe, q, k, v)[0] if recipe in QUANTIZED else 1e-2
     tokens = plan["token_count"].float().mean().item()
     check(
         f"{recipe.name} rows without exact blocks",

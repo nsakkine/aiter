@@ -3931,13 +3931,14 @@ def mha_v4_sol3(
     shape it makes depends only on the input shapes, so this composes under
     torch.compile(fullgraph=True).
 
-    ``qkv_format`` is BF16, FP8 or MXFP6, and the three scale modes select another recipe of it as
-    in mha_v4(): FP8 with E8M0_PER_1X32 Q and K and an F32_PER_TENSOR V is MXFP8. The quantized
-    recipes quantize Q, K and V as mha_v4 does and route on the BF16 operands at their rows'
-    128-key blocks. FP8's pooled K and V are the block means under K's rotation and smoothing shift
-    and K's and V's own scales; MXFP8's pooled K takes E8M0 scales of its own, as its K does, and
-    its pooled V V's scale. MXFP6's token pass reads V from an FP8 copy with one power-of-two scale
-    per channel (quantize_v_fp8_e8m0), since packed MXFP6 V cannot be gathered by key.
+    ``qkv_format`` is BF16, FP8, MXFP6 or MXFP4, and the three scale modes select another recipe
+    of it as in mha_v4(): FP8 with E8M0_PER_1X32 Q and K and an F32_PER_TENSOR V is MXFP8. The
+    quantized recipes quantize Q, K and V as mha_v4 does and route on the BF16 operands at their
+    rows' 128-key blocks. FP8's pooled K and V are the block means under K's rotation and
+    smoothing shift and K's and V's own scales; MXFP8's pooled K takes E8M0 scales of its own, as
+    its K does, and its pooled V V's scale. The MXFP6 and MXFP4 token passes read V from an FP8
+    copy with one power-of-two scale per channel (quantize_v_fp8_e8m0), since packed MX V cannot
+    be gathered by key.
 
     ``force_block_mask`` (bool, broadcastable to (batch, heads, query tiles, KV blocks)) names
     blocks to compute exactly whatever the routing selects, for example a frozen selection or a
@@ -3953,9 +3954,10 @@ def mha_v4_sol3(
         AttentionFormat.BF16,
         AttentionFormat.FP8_E4M3,
         AttentionFormat.MXFP6,
+        AttentionFormat.MXFP4,
     ):
         raise NotImplementedError(
-            f"Sol^3 MHA v4 has BF16, FP8, MXFP8 and MXFP6 rows only; got {fmt.name}"
+            f"Sol^3 MHA v4 has BF16, FP8, MXFP8, MXFP6 and MXFP4 rows only; got {fmt.name}"
         )
     if return_lse:
         _check_lse_capable(fmt, fmt)
@@ -4003,7 +4005,11 @@ def mha_v4_sol3(
             k_mean,
             softmax_scale,
         )
-    if recipe.kind in (_RawRecipeKind.MXFP8, _RawRecipeKind.MXFP6):
+    if recipe.kind in (
+        _RawRecipeKind.MXFP8,
+        _RawRecipeKind.MXFP6,
+        _RawRecipeKind.MXFP4,
+    ):
         k_mean = _k_mean(k, recipe.kind)
         return _with_k_mean_in_lse(
             _mha_v4_sol3_mx(
@@ -4070,15 +4076,15 @@ def _mha_v4_sol3_mx(
     block_tile: tuple[int, int],
     sorted_dispatch: Optional[bool],  # noqa: UP045
 ) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
-    """mha_v4_sol3's MXFP8 or MXFP6 row, given the BF16 routing plan. The returned LSE still
-    holds K's smoothing shift."""
+    """mha_v4_sol3's MXFP8, MXFP6 or MXFP4 row, given the BF16 routing plan. The returned LSE
+    still holds K's smoothing shift."""
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** -0.5
-    inputs = (
-        _sol3_mxfp8_inputs
-        if recipe.kind == _RawRecipeKind.MXFP8
-        else _sol3_mxfp6_inputs
-    )
+    inputs = {
+        _RawRecipeKind.MXFP8: _sol3_mxfp8_inputs,
+        _RawRecipeKind.MXFP6: _sol3_mxfp6_inputs,
+        _RawRecipeKind.MXFP4: _sol3_mxfp4_inputs,
+    }[recipe.kind]
     args, kwargs = inputs(q, k, v, plan, k_mean, softmax_scale, block_tile[1])
     return mha_v4_packed(
         *args,
@@ -4243,6 +4249,64 @@ def _sol3_mxfp6_inputs(
         lut_count=plan["lut_count"],
         mean_k=mean_k,
         mean_v=mean_v[:, :blocks],
+        mean_v_scale=mean_v_scale,
+        block_remaining=plan["block_remaining"],
+        token_ids=plan["token_ids"],
+        token_start=plan["token_start"],
+        token_count=plan["token_count"],
+        v_tok=v_tok,
+        v_tok_scale=v_tok_scale,
+    )
+    return args, kwargs
+
+
+def _sol3_mxfp4_inputs(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    plan: dict,
+    k_mean: Optional[Tensor],  # noqa: UP045
+    softmax_scale: float,
+    tile_n: int,
+) -> tuple[tuple, dict]:
+    """The quantized operands of an MXFP4 Sol^3 launch, split as _sol3_mxfp6_inputs splits them.
+
+    Q, K and V are quantized as mha_v4_sol's MXFP4 row quantizes them, K less its smoothing
+    shift, and the pooled K and V are the plan's block means through the same packers, each with
+    E8M0 scales of its own. The token pass reads V from an FP8 copy with one power-of-two scale
+    per channel, since packed MXFP4 V cannot be gathered by key.
+    """
+    q_quantized, q_descale = quantize_mxfp4_q(q, mha_v4_q_multiplier(softmax_scale))
+    k_raw, k_descale = quantize_mxfp4_k(k, k_mean)
+    v_raw, v_descale = quantize_v_mxfp4_fp6_p(v)
+    v_tok, v_tok_scale = quantize_v_fp8_e8m0(v)
+    pooled_k = plan["mean_k"]
+    if k_mean is not None:
+        pooled_k = (pooled_k.float() - k_mean.float().unsqueeze(1)).to(torch.bfloat16)
+    mean_k, mean_k_scale = _sol_attn_pack_k(pooled_k, "mxfp4", tile_n)
+    blocks = plan["mean_v"].shape[1]
+    mean_v_raw, mean_v_scale = quantize_v_mxfp4_fp6_p(
+        _sol_attn_pad_to_tile(plan["mean_v"], tile_n)
+    )
+    mxfp4 = AttentionFormat.MXFP4
+    args = (
+        q_quantized,
+        mxfp4_k_view(k_raw, k_descale),
+        mxfp4_v_view(v_raw, v_descale, k.shape[1]),
+        q_descale,
+        k_descale,
+        v_descale,
+        mxfp4,
+        mxfp4,
+        mxfp4,
+    )
+    kwargs = dict(
+        kv_block_indices=plan["kv_block_indices"],
+        lut_start=plan["lut_start"],
+        lut_count=plan["lut_count"],
+        mean_k=mean_k,
+        mean_v=mxfp4_v_view(mean_v_raw, mean_v_scale, blocks),
+        mean_k_scale=mean_k_scale,
         mean_v_scale=mean_v_scale,
         block_remaining=plan["block_remaining"],
         token_ids=plan["token_ids"],
