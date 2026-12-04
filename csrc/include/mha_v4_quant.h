@@ -50,6 +50,14 @@ void quantize_v_mxfp6_fp6_p(aiter_tensor_t& out,
                             const aiter_tensor_t& input,
                             int64_t head_split = 1);
 
+// hd128 quantize_v_mxfp6_fp6_p that also writes BSHD FP8 V from the same read, divided by the
+// power-of-two per-(batch, head, channel) scale whose biased exponents fp8_exponent holds.
+void quantize_v_mxfp6_fp6_p_fp8(aiter_tensor_t& out,
+                                aiter_tensor_t& scale,
+                                aiter_tensor_t& fp8_out,
+                                const aiter_tensor_t& fp8_exponent,
+                                const aiter_tensor_t& input);
+
 void rotate_activation_mxfp4_quant(aiter_tensor_t& out,
                                    aiter_tensor_t& scale,
                                    const aiter_tensor_t& input,

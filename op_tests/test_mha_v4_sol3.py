@@ -24,6 +24,11 @@ from aiter.ops.mha_v4 import (
     mha_v4_operands,
     mha_v4_sol3,
 )
+from aiter.ops.mha_v4_quant import (
+    quantize_v_fp8_e8m0,
+    quantize_v_mxfp6_fp6_p,
+    quantize_v_mxfp6_fp6_p_fp8_e8m0,
+)
 from aiter.ops.triton.attention.sol3_route import sol3_prepare
 
 BF16 = AttentionFormat.BF16
@@ -236,6 +241,28 @@ def test_overflow_stays_close():
     )
 
 
+def test_fused_v_quantization(case, seed):
+    """The single read of V that MXFP6 Sol^3 makes writes both V images bit for bit as the two
+    separate quantizers do, from the channel maxima routing took while pooling V."""
+    q, k, v = operands(*case, seed=seed)
+    plan = sol3_prepare(q, k, v, BLOCK_N=128, v_absmax=True)
+    raw, scale, fp8, exponent = quantize_v_mxfp6_fp6_p_fp8_e8m0(v, plan["v_absmax"])
+    ref_raw, ref_scale = quantize_v_mxfp6_fp6_p(v)
+    ref_fp8, ref_exponent = quantize_v_fp8_e8m0(v)
+
+    def backing(x):
+        return x.new_empty(0).set_(x.untyped_storage())
+
+    check(
+        f"{case} fused V quantization",
+        torch.equal(backing(raw), backing(ref_raw))
+        and torch.equal(scale, ref_scale)
+        and torch.equal(fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+        and torch.equal(exponent, ref_exponent),
+        "MXFP6 V, its scales, FP8 V and its exponents bitwise identical",
+    )
+
+
 def test_compile(fmt=BF16):
     q, k, v = operands(2, 3000, 3000, 4, 2, seed=5)
     eager = mha_v4_sol3(q, k, v, qkv_format=fmt)
@@ -257,6 +284,7 @@ def main():
     test_compile()
     for i, case in enumerate(CASES):
         test_case_mxfp6(case, seed=i)
+        test_fused_v_quantization(case, seed=i)
     for fmt in (BF16, MXFP6):
         test_rows_without_exact_blocks(fmt)
     test_compile(MXFP6)

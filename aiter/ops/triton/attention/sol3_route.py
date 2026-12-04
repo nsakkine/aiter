@@ -102,6 +102,7 @@ def sol3_prepare(
     force_block_mask: torch.Tensor | None = None,
     local_band: bool = True,
     token_capacity: int | None = None,
+    v_absmax: bool = False,
 ) -> dict[str, Any]:
     """
     Route Q against K/V for Sol^3 attention and build every kernel input from that routing.
@@ -135,6 +136,8 @@ def sol3_prepare(
         seqlen_k // 8 by default; on Wan 2.2 the routing selects 3 to 7% of the keys. A work item
         whose keys do not fit gets its Mixed blocks that have a selected key computed as Full
         instead, so the result stays correct but slower.
+    v_absmax: also return V's per-block channel |max|, taken while pooling V, for
+        quantize_v_mxfp6_fp6_p_fp8_e8m0.
 
     Returns a dict with:
         mean_k, mean_v: BF16 (batch, num_kv_blocks, nheads_kv, d) pooled K/V, contiguous.
@@ -148,6 +151,7 @@ def sol3_prepare(
             routing, for reference comparisons.
         token_overflow: int32 scalar tensor, the number of work items over the token capacity.
         num_q_tiles, num_kv_blocks, remaining_Ds, token_capacity: Python ints.
+        v_absmax: fp32 (batch * nheads_kv, num_kv_blocks, d) with v_absmax, else None.
 
     Work items are indexed (b * nheads_q + h) * num_q_tiles + q_tile throughout. Every output
     shape depends only on the input shapes, so this is traceable under
@@ -193,8 +197,20 @@ def sol3_prepare(
     k_mean, k_var = sol_attn_pool(
         k, BLOCK_N, torch.float32, aux=POOL_AUX_VARIANCE, aux_dtype=torch.float32
     )
+    v_block_absmax = (
+        torch.empty(
+            (batch * nhead_kv, num_kv_blocks, head_dim), dtype=torch.float32, device=dev
+        )
+        if v_absmax
+        else None
+    )
     v_mean, v_var = sol_attn_pool(
-        v, BLOCK_N, torch.float32, aux=POOL_AUX_VARIANCE, aux_dtype=torch.float32
+        v,
+        BLOCK_N,
+        torch.float32,
+        aux=POOL_AUX_VARIANCE,
+        aux_dtype=torch.float32,
+        absmax=v_block_absmax,
     )
     q_mean, _ = sol_attn_pool(q, BLOCK_M, torch.float32)
 
@@ -414,4 +430,5 @@ def sol3_prepare(
         "num_kv_blocks": num_kv_blocks,
         "remaining_Ds": remaining_Ds,
         "token_capacity": token_capacity,
+        "v_absmax": v_block_absmax,
     }

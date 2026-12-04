@@ -207,6 +207,7 @@ def run(q, k, v, args, fmt):
             softmax_scale=SOFTMAX_SCALE,
             BLOCK_M=block_tile[0],
             BLOCK_N=block_tile[1],
+            v_absmax=fmt == MXFP6,
         )
         plan = route()
         num_keys = k.shape[1]

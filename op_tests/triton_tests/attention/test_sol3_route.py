@@ -220,6 +220,28 @@ def test_pooled_kv_matches_block_means():
         torch.testing.assert_close(pooled[0, :, 0], ref, atol=0, rtol=1e-2)
 
 
+@pytest.mark.parametrize("block_n", BLOCK_NS)
+def test_v_absmax_is_the_block_channel_max_and_changes_nothing_else(block_n):
+    q, k, v = _operands(2, 300, 4133, 4, 2)
+    plain = sol3_prepare(q, k, v, BLOCK_N=block_n)
+    plan = sol3_prepare(q, k, v, BLOCK_N=block_n, v_absmax=True)
+    assert plain["v_absmax"] is None
+    # The two overallocated tables are only meaningful up to their used length.
+    used = {
+        "kv_block_indices": int(plain["lut_count"].sum()),
+        "token_ids": int(plain["token_count"].sum()),
+    }
+    for name, value in plain.items():
+        if isinstance(value, torch.Tensor):
+            n = used.get(name)
+            got = plan[name] if n is None else plan[name][:n]
+            assert torch.equal(got, value if n is None else value[:n]), name
+    for b in range(v.shape[0]):
+        for h in range(v.shape[2]):
+            xb, _, _ = _blocks(v[b, :, h].abs(), block_n)
+            assert torch.equal(plan["v_absmax"][b * v.shape[2] + h], xb.amax(1))
+
+
 def test_force_block_mask_is_full():
     q, k, v = _operands(1, 1024, 1024, 2, 1)
     base = sol3_prepare(q, k, v)
