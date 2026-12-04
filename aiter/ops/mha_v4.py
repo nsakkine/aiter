@@ -39,6 +39,7 @@ from aiter.ops.mha_v4_quant import (
     mxfp8_k_view_hd256,
     quantize_fp8,
     quantize_fp8_rotated,
+    quantize_fp8_under_scale,
     quantize_int8,
     quantize_mxfp4_k,
     quantize_mxfp4_k_hd256,
@@ -105,6 +106,7 @@ __all__ = (
     "native_fp8_format",
     "quantize_fp8",
     "quantize_fp8_rotated",
+    "quantize_fp8_under_scale",
     "quantize_int8",
     "quantize_mxfp4_k",
     "quantize_mxfp4_k_hd256",
@@ -3914,10 +3916,11 @@ def mha_v4_sol3(
     shape it makes depends only on the input shapes, so this composes under
     torch.compile(fullgraph=True).
 
-    ``qkv_format`` is BF16 or MXFP6. MXFP6 quantizes Q, K and V as mha_v4_sol does and routes on
-    the BF16 operands at its row's 128-key blocks. Its token pass reads V from an FP8 copy with
-    one power-of-two scale per channel (quantize_v_fp8_e8m0), since packed MXFP6 V cannot be
-    gathered by key.
+    ``qkv_format`` is BF16, FP8 or MXFP6. FP8 and MXFP6 quantize Q, K and V as mha_v4_sol does and
+    route on the BF16 operands at their rows' 128-key blocks. FP8's pooled K and V are the block
+    means under K's rotation and smoothing shift and K's and V's own scales. MXFP6's token pass
+    reads V from an FP8 copy with one power-of-two scale per channel (quantize_v_fp8_e8m0), since
+    packed MXFP6 V cannot be gathered by key.
 
     ``force_block_mask`` (bool, broadcastable to (batch, heads, query tiles, KV blocks)) names
     blocks to compute exactly whatever the routing selects, for example a frozen selection or a
@@ -3929,9 +3932,13 @@ def mha_v4_sol3(
     """
     out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4_sol3")
     fmt = AttentionFormat(qkv_format)
-    if fmt not in (AttentionFormat.BF16, AttentionFormat.MXFP6):
+    if fmt not in (
+        AttentionFormat.BF16,
+        AttentionFormat.FP8_E4M3,
+        AttentionFormat.MXFP6,
+    ):
         raise NotImplementedError(
-            f"Sol^3 MHA v4 has BF16 and MXFP6 rows only; got {fmt.name}"
+            f"Sol^3 MHA v4 has BF16, FP8 and MXFP6 rows only; got {fmt.name}"
         )
     if return_lse:
         _check_lse_capable(fmt, fmt)
@@ -3957,6 +3964,26 @@ def mha_v4_sol3(
         local_band=local_band,
         v_absmax=fmt == AttentionFormat.MXFP6,
     )
+    if fmt == AttentionFormat.FP8_E4M3:
+        k_mean = _k_mean(k, recipe.kind)
+        args, kwargs = _sol3_fp8_inputs(q, k, v, plan, k_mean)
+        return _with_k_mean_in_lse(
+            mha_v4_packed(
+                *args,
+                *recipe.scale_modes,
+                v_pack=recipe.v_pack,
+                softmax_scale=softmax_scale,
+                out=out,
+                return_lse=return_lse,
+                block_tile=block_tile,
+                sorted_dispatch=sorted_dispatch,
+                **kwargs,
+            ),
+            return_lse,
+            q,
+            k_mean,
+            softmax_scale,
+        )
     if fmt == AttentionFormat.MXFP6:
         k_mean = _k_mean(k, recipe.kind)
         return _with_k_mean_in_lse(
@@ -4040,6 +4067,51 @@ def _mha_v4_sol3_mxfp6(
         sorted_dispatch=sorted_dispatch,
         **kwargs,
     )
+
+
+def _sol3_fp8_inputs(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    plan: dict,
+    k_mean: Optional[Tensor],  # noqa: UP045
+) -> tuple[tuple, dict]:
+    """The quantized operands of an FP8 Sol^3 launch, split as _sol3_mxfp6_inputs splits them.
+
+    Q and K are rotated and quantized per tensor as mha_v4_sol does, K less its smoothing shift,
+    and V is quantized per tensor. The kernel descales the pooled columns with the exact ones'
+    scales, so the plan's block means take K's rotation and shift and K's and V's scales.
+    """
+    q_quantized, q_descale = quantize_fp8_rotated(q)
+    k_quantized, k_descale = quantize_fp8_rotated(k, k_mean)
+    v_quantized, v_descale = quantize_fp8(v)
+    mean_k = quantize_fp8_under_scale(
+        plan["mean_k"], k_descale, rotate=True, mean=k_mean
+    )
+    mean_v = quantize_fp8_under_scale(plan["mean_v"], v_descale)
+    fp8 = AttentionFormat.FP8_E4M3
+    args = (
+        q_quantized,
+        k_quantized,
+        v_quantized,
+        q_descale,
+        k_descale,
+        v_descale,
+        fp8,
+        fp8,
+        fp8,
+    )
+    return args, {
+        "kv_block_indices": plan["kv_block_indices"],
+        "lut_start": plan["lut_start"],
+        "lut_count": plan["lut_count"],
+        "mean_k": mean_k,
+        "mean_v": mean_v,
+        "block_remaining": plan["block_remaining"],
+        "token_ids": plan["token_ids"],
+        "token_start": plan["token_start"],
+        "token_count": plan["token_count"],
+    }
 
 
 def _sol3_mxfp6_inputs(

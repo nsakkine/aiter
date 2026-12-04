@@ -5,8 +5,8 @@
 
 The emulation computes, per work item, the softmax over its Full blocks and selected keys plus
 one pooled column per other block, weighted by that block's remaining keys, from the tensors
-sol3_prepare() returned. MXFP6 is held to the error dense MXFP6 MHA v4 makes against BF16 on
-the same operands, since its quantization dominates. Run as a script:
+sol3_prepare() returned. FP8 and MXFP6 are held to the error their dense MHA v4 rows make against
+BF16 on the same operands, since their quantization dominates. Run as a script:
 python3 op_tests/test_mha_v4_sol3.py
 """
 
@@ -23,6 +23,7 @@ from aiter.ops.mha_v4 import (
     mha_v4_block_tile,
     mha_v4_operands,
     mha_v4_sol3,
+    scale_modes_for_formats,
 )
 from aiter.ops.mha_v4_quant import (
     quantize_v_fp8_e8m0,
@@ -32,7 +33,9 @@ from aiter.ops.mha_v4_quant import (
 from aiter.ops.triton.attention.sol3_route import sol3_prepare
 
 BF16 = AttentionFormat.BF16
+FP8 = AttentionFormat.FP8_E4M3
 MXFP6 = AttentionFormat.MXFP6
+QUANTIZED = (FP8, MXFP6)
 CASES = [
     # (batch, seqlen_q, seqlen_k, heads_q, heads_kv)
     (1, 4096, 4096, 2, 2),
@@ -150,23 +153,24 @@ def test_case(case, seed):
 
 
 def _plan_tile(fmt):
-    scale_mode = (
-        AttentionScaleMode.E8M0_PER_1X32 if fmt == MXFP6 else AttentionScaleMode.NONE
-    )
     v_pack = AttentionPack.V_FOR_FP6_P if fmt == MXFP6 else AttentionPack.DEFAULT
     return mha_v4_block_tile(
-        mha_v4_operands(fmt, fmt, fmt, scale_mode, scale_mode, scale_mode, v_pack),
+        mha_v4_operands(fmt, fmt, fmt, *scale_modes_for_formats(fmt, fmt, fmt), v_pack),
         MHA_V4_SOL3_MODE,
     )
 
 
-def test_case_mxfp6(case, seed):
+def _dense_floor(fmt, q, k, v):
+    return rel(mha_v4(q, k, v, fmt, fmt, fmt), mha_v4(q, k, v, BF16, BF16, BF16))
+
+
+def test_case_quantized(fmt, case, seed):
     q, k, v = operands(*case, seed=seed)
-    tile = _plan_tile(MXFP6)
+    tile = _plan_tile(fmt)
     plan = sol3_prepare(q, k, v, BLOCK_M=tile[0], BLOCK_N=tile[1])
-    out, lse = mha_v4_sol3(q, k, v, return_lse=True, qkv_format=MXFP6)
+    out, lse = mha_v4_sol3(q, k, v, return_lse=True, qkv_format=fmt)
     ref, ref_lse = emulate(q, k, v, plan, tile)
-    floor = rel(mha_v4(q, k, v, MXFP6, MXFP6, MXFP6), mha_v4(q, k, v, BF16, BF16, BF16))
+    floor = _dense_floor(fmt, q, k, v)
     cos = (
         torch.nn.functional.cosine_similarity(
             out.float().flatten(0, 2), ref.flatten(0, 2), dim=1
@@ -177,17 +181,18 @@ def test_case_mxfp6(case, seed):
     err = rel(out, ref)
     tokens = plan["token_count"].float().mean().item()
     check(
-        f"{case} MXFP6 vs emulation",
+        f"{case} {fmt.name} vs emulation",
         err < 1.25 * floor and cos > 0.98,
-        f"rel {err:.4f} (dense MXFP6 {floor:.4f}) min-row-cos {cos:.4f}, {tokens:.0f} keys/item",
+        f"rel {err:.4f} (dense {fmt.name} {floor:.4f}) min-row-cos {cos:.4f}, "
+        f"{tokens:.0f} keys/item",
     )
     lse_err = (lse - ref_lse).abs().max().item()
-    check(f"{case} MXFP6 lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
-    again = mha_v4_sol3(q, k, v, qkv_format=MXFP6)
-    check(f"{case} MXFP6 repeat", torch.equal(again, out), "bitwise identical")
-    raster = mha_v4_sol3(q, k, v, qkv_format=MXFP6, sorted_dispatch=False)
+    check(f"{case} {fmt.name} lse", lse_err < 0.1, f"max abs {lse_err:.3f}")
+    again = mha_v4_sol3(q, k, v, qkv_format=fmt)
+    check(f"{case} {fmt.name} repeat", torch.equal(again, out), "bitwise identical")
+    raster = mha_v4_sol3(q, k, v, qkv_format=fmt, sorted_dispatch=False)
     check(
-        f"{case} MXFP6 raster dispatch",
+        f"{case} {fmt.name} raster dispatch",
         torch.equal(raster, out),
         "bitwise identical to sorted",
     )
@@ -205,12 +210,7 @@ def test_rows_without_exact_blocks(fmt):
     out = mha_v4_sol3(q, k, v, beta1=1e9, qkv_format=fmt, local_band=False)
     ref, _ = emulate(q, k, v, plan, tile)
     err = rel(out, ref)
-    if fmt == MXFP6:
-        bound = 1.25 * rel(
-            mha_v4(q, k, v, MXFP6, MXFP6, MXFP6), mha_v4(q, k, v, BF16, BF16, BF16)
-        )
-    else:
-        bound = 1e-2
+    bound = 1.25 * _dense_floor(fmt, q, k, v) if fmt in QUANTIZED else 1e-2
     tokens = plan["token_count"].float().mean().item()
     check(
         f"{fmt.name} rows without exact blocks",
@@ -282,12 +282,15 @@ def main():
     test_force_all_is_dense()
     test_overflow_stays_close()
     test_compile()
+    for fmt in QUANTIZED:
+        for i, case in enumerate(CASES):
+            test_case_quantized(fmt, case, seed=i)
     for i, case in enumerate(CASES):
-        test_case_mxfp6(case, seed=i)
         test_fused_v_quantization(case, seed=i)
-    for fmt in (BF16, MXFP6):
+    for fmt in (BF16, *QUANTIZED):
         test_rows_without_exact_blocks(fmt)
-    test_compile(MXFP6)
+    for fmt in QUANTIZED:
+        test_compile(fmt)
     print("ALL PASSED")
 
 

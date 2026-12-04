@@ -392,6 +392,44 @@ def quantize_fp8_rotated(
     )
 
 
+def quantize_fp8_under_scale(
+    input: Tensor,
+    scale: Tensor,
+    rotate: bool = False,
+    mean: Optional[Tensor] = None,  # noqa: UP045
+) -> Tensor:
+    """FP8-quantize `input` under an existing per-tensor `scale`, for values a kernel descales
+    with another tensor's scale, such as Sol^3's pooled K and V.
+
+    `rotate` first applies quantize_fp8_rotated's rotation, less `mean`, so block means of K land
+    in the basis of its rotated codes. Means never exceed the amax that set the scale.
+    """
+    if not input.is_contiguous():
+        raise ValueError(
+            "FP8 quantization under a given scale requires contiguous input"
+        )
+    if rotate:
+        if input.shape[-1] != 128:
+            raise ValueError("rotated FP8 quantization requires hd128 input")
+        rotated = torch.empty_like(input)
+        rotate_activation_hd128(rotated, input, mean)
+        input = rotated
+    elif mean is not None:
+        raise ValueError("mean is removed ahead of the rotation; it needs rotate=True")
+    numel = input.numel()
+    output = input.new_empty(input.shape, dtype=dtypes.fp8)
+    mha_v4_per_tensor_quant_kernel[(triton.cdiv(numel, MHA_V4_PER_TENSOR_BLOCK_SIZE),)](
+        input,
+        output,
+        scale,
+        numel,
+        IS_INT8=False,
+        BLOCK_SIZE=MHA_V4_PER_TENSOR_BLOCK_SIZE,
+        num_warps=8,
+    )
+    return output
+
+
 def block_scale_storage(
     input: Tensor,
     batch: int,
