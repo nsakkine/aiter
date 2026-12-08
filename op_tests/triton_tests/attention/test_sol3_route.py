@@ -18,6 +18,8 @@ SHAPES = [
     (2, 1000, 1000, 4, 2),
     (1, 512, 2048, 2, 1),
     (1, 300, 4133, 8, 1),
+    # More KV blocks than one finalize split covers.
+    (1, 512, 20000, 2, 1),
 ]
 # The BF16 row pools 64-key blocks, the MXFP6 row 128-key ones.
 BLOCK_NS = [SOL3_TS_KV, 128]
@@ -226,16 +228,19 @@ def test_v_absmax_is_the_block_channel_max_and_changes_nothing_else(block_n):
     plain = sol3_prepare(q, k, v, BLOCK_N=block_n)
     plan = sol3_prepare(q, k, v, BLOCK_N=block_n, v_absmax=True)
     assert plain["v_absmax"] is None
-    # The two overallocated tables are only meaningful up to their used length.
-    used = {
-        "kv_block_indices": int(plain["lut_count"].sum()),
-        "token_ids": int(plain["token_count"].sum()),
-    }
+    # The two overallocated tables are only meaningful inside their spans.
+    def used(p, name):
+        if name == "token_ids":
+            return p[name][: int(p["token_count"].sum())]
+        spans = zip(p["lut_start"].tolist(), p["lut_count"].tolist())
+        return torch.cat([p[name][s : s + n] for s, n in spans])
+
     for name, value in plain.items():
         if isinstance(value, torch.Tensor):
-            n = used.get(name)
-            got = plan[name] if n is None else plan[name][:n]
-            assert torch.equal(got, value if n is None else value[:n]), name
+            if name in ("token_ids", "kv_block_indices"):
+                assert torch.equal(used(plan, name), used(plain, name)), name
+            else:
+                assert torch.equal(plan[name], value), name
     for b in range(v.shape[0]):
         for h in range(v.shape[2]):
             xb, _, _ = _blocks(v[b, :, h].abs(), block_n)
@@ -252,8 +257,9 @@ def test_force_block_mask_is_full():
     assert not (plan["mixed_mask"] & forced).any()
 
 
-def test_capacity_overflow_promotes_to_full():
-    q, k, v = _operands(1, 2048, 2048, 4, 2, seed=3)
+@pytest.mark.parametrize("seqlen_k", [2048, 20000])
+def test_capacity_overflow_promotes_to_full(seqlen_k):
+    q, k, v = _operands(1, 2048, seqlen_k, 4, 2, seed=3)
     ample = sol3_prepare(q, k, v, token_capacity=q.numel())
     total = ample["token_count"].sum().item()
     assert total > 0
@@ -271,6 +277,10 @@ def test_capacity_overflow_promotes_to_full():
     expected = full | (mixed & hit & ~fits[:, None])
     assert torch.equal(plan["full_mask"].reshape(-1, nk), expected)
     assert torch.equal(_selected(plan, k.shape[1]), selected & fits[:, None])
+    spans = zip(plan["lut_start"].tolist(), plan["lut_count"].tolist())
+    for w, (s, n) in enumerate(spans):
+        row = plan["kv_block_indices"][s : s + n]
+        assert torch.equal(row, torch.nonzero(expected[w]).flatten().int()), w
 
 
 @pytest.mark.parametrize("batch,seqlen_q,seqlen_k,nhead_q,nhead_kv", SHAPES[:2])

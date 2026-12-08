@@ -12,7 +12,8 @@
         "num_warps": 4
     },
     "_sol3_finalize_kernel": {
-        "BLOCK_B": 256,
-        "num_warps": 4
+        "BLOCK_B": 128,
+        "SPLIT": 256,
+        "num_warps": 2
     }
 }

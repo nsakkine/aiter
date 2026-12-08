@@ -27,7 +27,6 @@ from aiter.ops.triton._triton_kernels.attention.sol3_route import (
     _sol3_token_kernel,
 )
 from aiter.ops.triton.attention.sol_attn_pool import POOL_AUX_VARIANCE, sol_attn_pool
-from aiter.ops.triton.attention.utils import block_attn_mask_to_ragged_lut
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.tuned_config_utils import get_tuned_kernel_config
 
@@ -50,7 +49,9 @@ _CLASSIFY_FALLBACK = triton.Config(
 # KV block splits of the pooled-key statistics, and the blocks each split sums at a time.
 _KSTATS_SPLITS = 16
 _KSTATS_TILE = 16
-_FINALIZE_FALLBACK = triton.Config({"BLOCK_B": 256}, num_warps=4)
+_FINALIZE_FALLBACK = triton.Config({"BLOCK_B": 128, "SPLIT": 256}, num_warps=2)
+# The widest slice of a work item's earlier blocks the finalize kernel sums at a time.
+_FINALIZE_PREFIX_TILE = 2048
 _CUT_TILE = (8, 32)
 _SCAN_TILE = 1024
 
@@ -83,10 +84,10 @@ def _num_xcds() -> int:
 
 
 @torch.compiler.assume_constant_result
-def _finalize_tile() -> tuple[int, int]:
-    """(BLOCK_B, num_warps), read eagerly under torch.compile."""
+def _finalize_tile() -> tuple[int, int, int]:
+    """(BLOCK_B, SPLIT, num_warps), read eagerly under torch.compile."""
     config = _config("_sol3_finalize_kernel", _FINALIZE_FALLBACK)
-    return config.kwargs["BLOCK_B"], config.num_warps
+    return config.kwargs["BLOCK_B"], config.kwargs["SPLIT"], config.num_warps
 
 
 def sol3_prepare(
@@ -141,8 +142,8 @@ def sol3_prepare(
 
     Returns a dict with:
         mean_k, mean_v: BF16 (batch, num_kv_blocks, nheads_kv, d) pooled K/V, contiguous.
-        kv_block_indices, lut_start, lut_count: int32 ragged LUT of the Full blocks.
-            kv_block_indices is overallocated; only the spans are meaningful.
+        kv_block_indices, lut_start, lut_count: int32 ragged LUT of the Full blocks. Work item
+            w's span starts at w * num_kv_blocks; only the spans are meaningful.
         block_remaining: uint8 (num_work_items, remaining_Ds), each block's number of keys that
             are not computed exactly, 0 past num_kv_blocks.
         token_ids, token_start, token_count: int32 selected key ids per work item. token_ids
@@ -207,7 +208,7 @@ def sol3_prepare(
     v_mean, v_var = sol_attn_pool(
         v,
         BLOCK_N,
-        torch.float32,
+        torch.bfloat16,
         aux=POOL_AUX_VARIANCE,
         aux_dtype=torch.float32,
         absmax=v_block_absmax,
@@ -395,8 +396,19 @@ def sol3_prepare(
     block_remaining = torch.empty(
         (num_items, remaining_Ds), dtype=torch.uint8, device=dev
     )
-    block_b, finalize_warps = _finalize_tile()
-    _sol3_finalize_kernel[(num_items,)](
+    kv_block_indices = torch.empty(
+        num_items * num_kv_blocks, dtype=torch.int32, device=dev
+    )
+    lut_start = torch.empty(num_items, dtype=torch.int32, device=dev)
+    lut_count = torch.empty_like(lut_start)
+    block_b, split, finalize_warps = _finalize_tile()
+    split_blocks = min(split, remaining_Ds)
+    block_b = min(block_b, split_blocks)
+    if split_blocks % block_b:
+        raise ValueError(
+            f"finalize split {split_blocks} is not a whole number of {block_b}-block tiles"
+        )
+    _sol3_finalize_kernel[(num_items, triton.cdiv(remaining_Ds, split_blocks))](
         counts,
         bits,
         total,
@@ -406,19 +418,22 @@ def sol3_prepare(
         mixed,
         block_remaining,
         token_ids,
+        kv_block_indices,
+        lut_start,
+        lut_count,
         seqlen_k,
         num_kv_blocks,
         remaining_Ds,
+        split_blocks,
         BLOCK_B=block_b,
         BLOCK_N=BLOCK_N,
+        BLOCK_P=min(triton.next_power_of_2(num_kv_blocks), _FINALIZE_PREFIX_TILE),
         num_warps=finalize_warps,
     )
 
-    full_mask = full.view(batch, nhead_q, num_q_tiles, num_kv_blocks)
-    kv_block_indices, lut_start, lut_count = block_attn_mask_to_ragged_lut(full_mask)
     return {
         "mean_k": k_mean.to(torch.bfloat16),
-        "mean_v": v_mean.to(torch.bfloat16),
+        "mean_v": v_mean,
         "kv_block_indices": kv_block_indices,
         "lut_start": lut_start,
         "lut_count": lut_count,
@@ -426,7 +441,7 @@ def sol3_prepare(
         "token_ids": token_ids,
         "token_start": token_start,
         "token_count": token_count,
-        "full_mask": full_mask,
+        "full_mask": full.view(batch, nhead_q, num_q_tiles, num_kv_blocks),
         "mixed_mask": mixed.view(batch, nhead_q, num_q_tiles, num_kv_blocks),
         "token_overflow": token_overflow,
         "num_q_tiles": num_q_tiles,

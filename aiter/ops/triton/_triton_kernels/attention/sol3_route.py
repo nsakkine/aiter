@@ -46,7 +46,7 @@ _sol3_token_kernel_repr = make_kernel_repr(
 _sol3_cut_kernel_repr = make_kernel_repr("_sol3_cut_kernel", ["BLOCK_W", "BLOCK_S"])
 _sol3_scan_kernel_repr = make_kernel_repr("_sol3_scan_kernel", ["BLOCK_W"])
 _sol3_finalize_kernel_repr = make_kernel_repr(
-    "_sol3_finalize_kernel", ["BLOCK_B", "BLOCK_N"]
+    "_sol3_finalize_kernel", ["BLOCK_B", "BLOCK_N", "BLOCK_P"]
 )
 
 
@@ -546,29 +546,59 @@ def _sol3_finalize_kernel(
     mixed_ptr,
     remaining_ptr,
     tok_ptr,
+    lut_ptr,
+    lut_start_ptr,
+    lut_count_ptr,
     seqlen_k,
     num_kv_blocks,
     remaining_Ds,
+    split_blocks,
     BLOCK_B: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_P: tl.constexpr,
 ):
     """
-    Program w finishes work item w, BLOCK_B blocks at a time. A fitting item writes its selected
-    key ids, ascending, from start[w] on. An item over the capacity instead has its Mixed blocks
-    with a selected key promoted to Full. Then full and mixed hold the final routing in place, and
-    remaining (items, remaining_Ds) uint8 each block's keys not computed exactly, 0 past
-    num_kv_blocks.
+    Program (w, s) finishes blocks [s * split_blocks, (s + 1) * split_blocks) of work item w,
+    BLOCK_B blocks at a time. A fitting item writes its selected key ids, ascending, from start[w]
+    on. An item over the capacity instead has its Mixed blocks with a selected key promoted to
+    Full. Then full and mixed hold the final routing in place, and remaining (items, remaining_Ds)
+    uint8 each block's keys not computed exactly, 0 past num_kv_blocks.
+
+    The item's Full blocks go to lut[w * num_kv_blocks:], ascending, with lut_start and lut_count
+    their span. A split's first token and LUT slots count the selected keys and Full blocks of the
+    item's earlier blocks, BLOCK_P at a time, so splits need not wait for each other. Another
+    split may be promoting those blocks meanwhile, so an item over the capacity counts them Full
+    from full | (count > 0), which promotion only grows, rather than from mixed, which it clears:
+    only Mixed blocks have selected keys.
     """
     item = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
     WORDS: tl.constexpr = max(2, BLOCK_N // 32)
     WORD_BITS: tl.constexpr = BLOCK_N // WORDS
-    selected = tl.load(token_count_ptr + item)
-    over = selected != tl.load(total_ptr + item)
+    over = tl.load(token_count_ptr + item) != tl.load(total_ptr + item)
+    b_lo = split * split_blocks
+    b_hi = tl.minimum(b_lo + split_blocks, remaining_Ds)
+    b_end = tl.minimum(b_hi, num_kv_blocks)
+
     running = tl.load(start_ptr + item)
+    lut_running = 0
+    for p0 in range(0, tl.minimum(b_lo, num_kv_blocks), BLOCK_P):
+        prev = p0 + tl.arange(0, BLOCK_P)
+        before = prev < tl.minimum(b_lo, num_kv_blocks)
+        off = item * num_kv_blocks + prev
+        cnt = tl.load(count_ptr + off, mask=before, other=0)
+        full = tl.load(full_ptr + off, mask=before, other=0) != 0
+        if over:
+            full = full | (cnt > 0)
+        else:
+            running += tl.sum(cnt)
+        lut_running += tl.sum(full.to(tl.int32))
+
+    lut_base = lut_ptr + item * num_kv_blocks
     lane = tl.arange(0, BLOCK_N)
-    for b0 in range(0, remaining_Ds, BLOCK_B):
+    for b0 in range(b_lo, b_hi, BLOCK_B):
         blocks = b0 + tl.arange(0, BLOCK_B)
-        ok = blocks < num_kv_blocks
+        ok = blocks < b_end
         off = item * num_kv_blocks + blocks
         cnt = tl.load(count_ptr + off, mask=ok, other=0)
         full = tl.load(full_ptr + off, mask=ok, other=0) != 0
@@ -581,11 +611,18 @@ def _sol3_finalize_kernel(
         tl.store(
             remaining_ptr + item * remaining_Ds + blocks,
             left.to(tl.uint8),
-            mask=blocks < remaining_Ds,
+            mask=blocks < b_hi,
         )
         if over:
             tl.store(full_ptr + off, full, mask=ok)
             tl.store(mixed_ptr + off, mixed & ~full, mask=ok)
+        f = (full & ok).to(tl.int32)
+        tl.store(
+            lut_base + lut_running + tl.cumsum(f, 0) - f,
+            blocks.to(tl.int32),
+            mask=f != 0,
+        )
+        lut_running += tl.sum(f)
         n = tl.sum(cnt)
         if n > 0:
             word = off[:, None] * WORDS + lane[None, :] // WORD_BITS
@@ -601,3 +638,7 @@ def _sol3_finalize_kernel(
                 mask=hit != 0,
             )
             running += n
+    if split == tl.num_programs(1) - 1:
+        tl.store(lut_count_ptr + item, lut_running)
+    if split == 0:
+        tl.store(lut_start_ptr + item, (item * num_kv_blocks).to(tl.int32))
