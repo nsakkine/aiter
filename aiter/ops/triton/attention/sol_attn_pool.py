@@ -65,7 +65,10 @@ def _pool_tile(block: int, element_size: int, aux: int) -> tuple[int, int, int]:
     chunks of one head over four warps, within 10% of the best tile found in every case but an
     8-bit 64-token block, which is too small a program and wants two heads on one warp. With a
     second statistic, 32-row chunks and one warp per 128 bytes of block height stay within 7%,
-    except that an 8-bit input's two fp32 accumulators want shorter chunks as the block grows.
+    except that an 8-bit input's two fp32 accumulators want shorter chunks as the block grows, and
+    a bf16 128-token block, measured again at 5 to 40 heads and 32K to 76K tokens, pools 8-row
+    chunks over eight warps faster for either statistic: 25-33% for the variance, 4-8% for the
+    square mean.
 
     Marked constant so torch.compile reads the file eagerly rather than tracing the read.
     """
