@@ -310,6 +310,26 @@ def test_compiles_fullgraph_and_matches_eager():
             assert compiled[name] == value, name
 
 
+def test_compiled_routing_is_one_opaque_op():
+    # Inductor would recompile the routing kernels without their AMD buffer loads.
+    q, k, v = _operands(1, 512, 512, 2, 1)
+    targets = []
+
+    def backend(gm, example_inputs):
+        targets.extend(str(node.target) for node in gm.graph.nodes)
+        return gm.forward
+
+    plan = torch.compile(sol3_prepare, backend=backend, fullgraph=True)(
+        q, k, v, v_absmax=True
+    )
+    assert "aiter.sol3_prepare.default" in targets
+    assert not any("triton_kernel_wrapper" in t for t in targets)
+    assert plan["v_absmax"] is not None
+    assert torch.compile(sol3_prepare, backend=backend, fullgraph=True)(q, k, v)[
+        "v_absmax"
+    ] is None
+
+
 def test_rejects_bad_inputs():
     q, k, v = _operands(1, 256, 256, 2, 1)
     with pytest.raises(ValueError):

@@ -9,7 +9,7 @@ each query tile over the KV blocks and, inside the uncertain blocks, over indivi
 from __future__ import annotations
 
 import functools
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import triton
@@ -156,8 +156,102 @@ def sol3_prepare(
 
     Work items are indexed (b * nheads_q + h) * num_q_tiles + q_tile throughout. Every output
     shape depends only on the input shapes, so this is traceable under
-    torch.compile(fullgraph=True).
+    torch.compile(fullgraph=True), where it runs as the custom op aiter::sol3_prepare. Inductor
+    would recompile the routing kernels without tt.pointer_range=32 on their pointers, which on
+    AMD loses the buffer loads and costs about 0.1 ms per call on Wan 2.2.
     """
+    _check_inputs(q, k, v, BLOCK_N, force_block_mask)
+    geometry = _geometry(q, k, BLOCK_M, BLOCK_N, token_capacity)
+    if not 0 < geometry.token_capacity < 2**31:
+        raise ValueError(
+            f"token_capacity must be in [1, 2**31), got {geometry.token_capacity}"
+        )
+    args = (
+        q,
+        k,
+        v,
+        beta1,
+        beta2,
+        beta3,
+        softmax_scale,
+        BLOCK_M,
+        BLOCK_N,
+        force_block_mask,
+        local_band,
+        token_capacity,
+        v_absmax,
+    )
+    if not torch.compiler.is_compiling():
+        return _sol3_prepare(*args)
+    plan = dict(zip(_PLAN_TENSORS, _sol3_prepare_op(*args)))
+    if not v_absmax:
+        plan["v_absmax"] = None
+    plan.update(
+        num_q_tiles=geometry.num_q_tiles,
+        num_kv_blocks=geometry.num_kv_blocks,
+        remaining_Ds=geometry.remaining_Ds,
+        token_capacity=geometry.token_capacity,
+    )
+    return plan
+
+
+# The plan's tensors in the order aiter::sol3_prepare returns them.
+_PLAN_TENSORS = (
+    "mean_k",
+    "mean_v",
+    "kv_block_indices",
+    "lut_start",
+    "lut_count",
+    "block_remaining",
+    "token_ids",
+    "token_start",
+    "token_count",
+    "full_mask",
+    "mixed_mask",
+    "token_overflow",
+    "v_absmax",
+)
+
+
+class _Geometry(NamedTuple):
+    num_q_tiles: int
+    num_kv_blocks: int
+    num_items: int
+    remaining_Ds: int
+    token_capacity: int
+
+
+def _geometry(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    BLOCK_M: int,
+    BLOCK_N: int,
+    token_capacity: int | None,
+) -> _Geometry:
+    batch, seqlen_q, nhead_q, _ = q.shape
+    seqlen_k = k.shape[1]
+    num_q_tiles = triton.cdiv(seqlen_q, BLOCK_M)
+    num_kv_blocks = triton.cdiv(seqlen_k, BLOCK_N)
+    num_items = batch * nhead_q * num_q_tiles
+    quantum = max(_REMAINING_ROW_QUANTUM, BLOCK_N)
+    if token_capacity is None:
+        token_capacity = max(1, num_items * seqlen_k // 8)
+    return _Geometry(
+        num_q_tiles,
+        num_kv_blocks,
+        num_items,
+        quantum * triton.cdiv(num_kv_blocks, quantum),
+        token_capacity,
+    )
+
+
+def _check_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    BLOCK_N: int,
+    force_block_mask: torch.Tensor | None,
+) -> None:
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("q, k and v must be 4D (batch, seqlen, nheads, d)")
     if (
@@ -180,16 +274,31 @@ def sol3_prepare(
         raise ValueError(f"BLOCK_N must be 16, 32, 64 or 128, got {BLOCK_N}")
     if k.stride(3) != 1:
         raise ValueError("k must have a contiguous last dimension")
+    if force_block_mask is not None and force_block_mask.dtype != torch.bool:
+        raise ValueError(f"force_block_mask must be bool, got {force_block_mask.dtype}")
 
-    gqa = nhead_q // nhead_kv
-    num_q_tiles = triton.cdiv(seqlen_q, BLOCK_M)
-    num_kv_blocks = triton.cdiv(seqlen_k, BLOCK_N)
-    num_items = batch * nhead_q * num_q_tiles
-    rows = gqa * num_q_tiles
-    if token_capacity is None:
-        token_capacity = max(1, num_items * seqlen_k // 8)
-    if not 0 < token_capacity < 2**31:
-        raise ValueError(f"token_capacity must be in [1, 2**31), got {token_capacity}")
+
+def _sol3_prepare(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    beta3: float,
+    softmax_scale: float | None,
+    BLOCK_M: int,
+    BLOCK_N: int,
+    force_block_mask: torch.Tensor | None,
+    local_band: bool,
+    token_capacity: int | None,
+    v_absmax: bool,
+) -> dict[str, Any]:
+    batch, _, nhead_q, head_dim = q.shape
+    seqlen_k, nhead_kv = k.shape[1], k.shape[2]
+    num_q_tiles, num_kv_blocks, num_items, remaining_Ds, token_capacity = _geometry(
+        q, k, BLOCK_M, BLOCK_N, token_capacity
+    )
+    rows = nhead_q // nhead_kv * num_q_tiles
     if softmax_scale is None:
         softmax_scale = head_dim**-0.5
     s2 = softmax_scale * _LOG2E
@@ -220,10 +329,6 @@ def sol3_prepare(
     shift = torch.empty(num_items, dtype=torch.float32, device=dev)
     qbar = torch.empty((num_items, head_dim), dtype=torch.bfloat16, device=dev)
     if force_block_mask is not None:
-        if force_block_mask.dtype != torch.bool:
-            raise ValueError(
-                f"force_block_mask must be bool, got {force_block_mask.dtype}"
-            )
         forced = force_block_mask.expand(
             batch, nhead_q, num_q_tiles, num_kv_blocks
         ).contiguous()
@@ -391,8 +496,6 @@ def sol3_prepare(
         BLOCK_W=_SCAN_TILE,
     )
 
-    quantum = max(_REMAINING_ROW_QUANTUM, BLOCK_N)
-    remaining_Ds = quantum * triton.cdiv(num_kv_blocks, quantum)
     block_remaining = torch.empty(
         (num_items, remaining_Ds), dtype=torch.uint8, device=dev
     )
@@ -450,3 +553,88 @@ def sol3_prepare(
         "token_capacity": token_capacity,
         "v_absmax": v_block_absmax,
     }
+
+
+@torch.library.custom_op(
+    "aiter::sol3_prepare",
+    mutates_args=(),
+    schema="(Tensor q, Tensor k, Tensor v, float beta1, float beta2, float beta3, "
+    "float? softmax_scale, int BLOCK_M, int BLOCK_N, Tensor? force_block_mask, "
+    "bool local_band, int? token_capacity, bool v_absmax) -> Tensor[]",
+)
+def _sol3_prepare_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    beta3: float,
+    softmax_scale: float | None,
+    BLOCK_M: int,
+    BLOCK_N: int,
+    force_block_mask: torch.Tensor | None,
+    local_band: bool,
+    token_capacity: int | None,
+    v_absmax: bool,
+) -> list[torch.Tensor]:
+    """_sol3_prepare's tensors in _PLAN_TENSORS order, an empty v_absmax standing for None."""
+    plan = _sol3_prepare(
+        q,
+        k,
+        v,
+        beta1,
+        beta2,
+        beta3,
+        softmax_scale,
+        BLOCK_M,
+        BLOCK_N,
+        force_block_mask,
+        local_band,
+        token_capacity,
+        v_absmax,
+    )
+    if plan["v_absmax"] is None:
+        plan["v_absmax"] = q.new_empty(0, dtype=torch.float32)
+    return [plan[name] for name in _PLAN_TENSORS]
+
+
+@_sol3_prepare_op.register_fake
+def _sol3_prepare_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    beta3: float,
+    softmax_scale: float | None,
+    BLOCK_M: int,
+    BLOCK_N: int,
+    force_block_mask: torch.Tensor | None,
+    local_band: bool,
+    token_capacity: int | None,
+    v_absmax: bool,
+) -> list[torch.Tensor]:
+    batch, _, nhead_q, head_dim = q.shape
+    nhead_kv = k.shape[2]
+    num_q_tiles, num_kv_blocks, num_items, remaining_Ds, token_capacity = _geometry(
+        q, k, BLOCK_M, BLOCK_N, token_capacity
+    )
+    pooled = (batch, num_kv_blocks, nhead_kv, head_dim)
+    mask = (batch, nhead_q, num_q_tiles, num_kv_blocks)
+    per_item = lambda: q.new_empty(num_items, dtype=torch.int32)  # noqa: E731
+    absmax = (batch * nhead_kv, num_kv_blocks, head_dim) if v_absmax else (0,)
+    return [
+        q.new_empty(pooled, dtype=torch.bfloat16),
+        q.new_empty(pooled, dtype=torch.bfloat16),
+        q.new_empty(num_items * num_kv_blocks, dtype=torch.int32),
+        per_item(),
+        per_item(),
+        q.new_empty((num_items, remaining_Ds), dtype=torch.uint8),
+        q.new_empty(token_capacity, dtype=torch.int32),
+        per_item(),
+        per_item(),
+        q.new_empty(mask, dtype=torch.bool),
+        q.new_empty(mask, dtype=torch.bool),
+        q.new_empty((), dtype=torch.int32),
+        q.new_empty(absmax, dtype=torch.float32),
+    ]
