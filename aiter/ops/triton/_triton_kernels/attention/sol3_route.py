@@ -368,8 +368,9 @@ def _sol3_token_kernel(
     squares to stats (items, num_spans, 3). PASS 1 writes, per block, the number of keys above the
     cut to count (items, num_kv_blocks) and their bit mask to bits (items, num_kv_blocks, WORDS)
     int32, bit t of word w for key block * BLOCK_N + w * BLOCK_N / WORDS + t, where
-    WORDS = max(2, BLOCK_N / 32). A chunk with no Mixed block
-    reads no keys; PASS 1 writes its counts as 0 and leaves its bits unset.
+    WORDS = max(2, BLOCK_N / 32). Every chunk reads its keys, Mixed blocks or not: a branch on the
+    Mixed flags would stall each chunk's key load behind its flag load, and some row of a group
+    almost always has a Mixed block in the chunk anyway.
     """
     NB: tl.constexpr = BLOCK_T // BLOCK_N
     pid = remap_xcd(tl.program_id(0), num_programs, NUM_XCDS)
@@ -409,59 +410,47 @@ def _sol3_token_kernel(
         tile_mixed = tl.load(
             mixed_row[:, None] + blocks[None, :], mask=tile_ok, other=0
         )
-        if tl.sum(tile_mixed.to(tl.int32)) > 0:
-            tokens = chunk * BLOCK_T + tl.arange(0, BLOCK_T)
-            tok_ok = tokens < seqlen_k
-            kb = tl.load(
-                k_base + tokens[:, None].to(tl.int64) * stride_k_s + dims[None, :],
-                mask=tok_ok[:, None],
-                other=0.0,
+        tokens = chunk * BLOCK_T + tl.arange(0, BLOCK_T)
+        tok_ok = tokens < seqlen_k
+        kb = tl.load(
+            k_base + tokens[:, None].to(tl.int64) * stride_k_s + dims[None, :],
+            mask=tok_ok[:, None],
+            other=0.0,
+        )
+        score = tl.dot(q, tl.trans(kb)) * scale
+        elig = (
+            tl.reshape(
+                tl.broadcast_to(tile_mixed[:, :, None] != 0, [BLOCK_I, NB, BLOCK_N]),
+                [BLOCK_I, BLOCK_T],
             )
-            score = tl.dot(q, tl.trans(kb)) * scale
-            elig = (
-                tl.reshape(
-                    tl.broadcast_to(
-                        tile_mixed[:, :, None] != 0, [BLOCK_I, NB, BLOCK_N]
-                    ),
-                    [BLOCK_I, BLOCK_T],
-                )
-                & tok_ok[None, :]
+            & tok_ok[None, :]
+        )
+        if PASS == 0:
+            x = tl.where(elig, score - row_value[:, None], 0.0)
+            block_len = tl.minimum(tl.maximum(seqlen_k - blocks * BLOCK_N, 0), BLOCK_N)
+            cnt += tl.sum(
+                (tile_mixed != 0).to(tl.float32) * block_len[None, :].to(tl.float32),
+                1,
             )
-            if PASS == 0:
-                x = tl.where(elig, score - row_value[:, None], 0.0)
-                block_len = tl.minimum(
-                    tl.maximum(seqlen_k - blocks * BLOCK_N, 0), BLOCK_N
-                )
-                cnt += tl.sum(
-                    (tile_mixed != 0).to(tl.float32) * block_len[None, :].to(tl.float32),
-                    1,
-                )
-                s1 += x
-                s2 += x * x
-            else:
-                chosen = tl.reshape(
-                    (elig & (score > row_value[:, None])).to(tl.int32),
-                    [BLOCK_I, NB, BLOCK_N],
-                )
-                tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
-                tl.store(count_ptr + tile_off, tl.sum(chosen, 2), mask=tile_ok)
-                words = tl.sum(
-                    tl.reshape(chosen, [BLOCK_I, NB, WORDS, WORD_BITS])
-                    * lane_bit[None, None, None, :],
-                    3,
-                )
-                word_idx = tl.arange(0, WORDS)[None, None, :]
-                tl.store(
-                    bits_ptr + tile_off[:, :, None] * WORDS + word_idx,
-                    words,
-                    mask=tile_ok[:, :, None],
-                )
-        elif PASS == 1:
+            s1 += x
+            s2 += x * x
+        else:
+            chosen = tl.reshape(
+                (elig & (score > row_value[:, None])).to(tl.int32),
+                [BLOCK_I, NB, BLOCK_N],
+            )
             tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
+            tl.store(count_ptr + tile_off, tl.sum(chosen, 2), mask=tile_ok)
+            words = tl.sum(
+                tl.reshape(chosen, [BLOCK_I, NB, WORDS, WORD_BITS])
+                * lane_bit[None, None, None, :],
+                3,
+            )
+            word_idx = tl.arange(0, WORDS)[None, None, :]
             tl.store(
-                count_ptr + tile_off,
-                tl.zeros([BLOCK_I, NB], dtype=tl.int32),
-                mask=tile_ok,
+                bits_ptr + tile_off[:, :, None] * WORDS + word_idx,
+                words,
+                mask=tile_ok[:, :, None],
             )
 
     if PASS == 0:

@@ -323,6 +323,8 @@ def sol3_prepare(
         raise ValueError(
             f"token tile {block_t} is not a whole number of {BLOCK_N}-key blocks"
         )
+    # A second stage's key prefetch costs a 128-key tile more occupancy than it hides.
+    token_stages = 1 if block_t >= 128 else 2
     num_spans = triton.cdiv(seqlen_k, block_t * chunks)
     stats = torch.empty((num_items, num_spans, 3), dtype=torch.float32, device=dev)
     counts = torch.empty((num_items, num_kv_blocks), dtype=torch.int32, device=dev)
@@ -362,6 +364,7 @@ def sol3_prepare(
             HEAD_DIM=head_dim,
             NUM_XCDS=num_xcds,
             num_warps=num_warps,
+            num_stages=token_stages,
         )
 
     # Scores are summed about the row's mean block score, which keeps the sum of squares from
