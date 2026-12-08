@@ -864,8 +864,13 @@ int64_t promote_count(WorkOrder order, int64_t kv_tiles)
 // A counting sort over the LUT length would be O(n + bins), but positions within a bin would be
 // handed out by atomics in arbitrary order. That loses stability, and with it the identity
 // permutation for uniform counts, which is the case worth protecting most.
+//
+// A non-null token_count adds each entry's gathered keys, ts_kv to a tile rounded up, to its
+// count: Sol^3's work, built here so the launcher spends no element-wise launches on it.
 __global__ void rank_and_pack_work_table_kernel(int32_t* __restrict__ table,
                                                 const int32_t* __restrict__ lut_count,
+                                                const int32_t* __restrict__ token_count,
+                                                const int32_t ts_kv,
                                                 const int32_t total,
                                                 const int32_t q_tiles,
                                                 const int32_t nhead,
@@ -877,7 +882,10 @@ __global__ void rank_and_pack_work_table_kernel(int32_t* __restrict__ table,
 
     for(int32_t slot = threadIdx.x; slot < total; slot += blockDim.x)
     {
-        const uint32_t level = static_cast<uint32_t>(lut_count[slot] / bucket);
+        const int32_t count =
+            lut_count[slot] +
+            (token_count == nullptr ? 0 : (token_count[slot] + ts_kv - 1) / ts_kv);
+        const uint32_t level = static_cast<uint32_t>(count / bucket);
         if(order == static_cast<int32_t>(WorkOrder::HeadLocal) ||
            order == static_cast<int32_t>(WorkOrder::HeadPromoted))
         {
@@ -886,8 +894,8 @@ __global__ void rank_and_pack_work_table_kernel(int32_t* __restrict__ table,
             // level, or for a promoted row its (batch, head), so promoted rows run head by head.
             // The slot takes the low 31 bits; it is below kWorkTableFusedMax.
             const uint32_t head   = static_cast<uint32_t>(slot / q_tiles);
-            const bool promoted   = promote > 0 && lut_count[slot] >= promote;
-            const int32_t clamped = min(max(lut_count[slot], 0), kWorkTableMaxCount);
+            const bool promoted   = promote > 0 && count >= promote;
+            const int32_t clamped = min(max(count, 0), kWorkTableMaxCount);
             const uint64_t group  = promoted ? 0u : head + 1u;
             const uint64_t rank =
                 promoted ? head : static_cast<uint32_t>(kWorkTableMaxCount - clamped);
@@ -925,10 +933,13 @@ build_sorted_work_table(const at::Tensor& lut_count,
                         int64_t nhead,
                         int64_t q_tiles,
                         WorkOrder order,
-                        int64_t bucket  = 1,
-                        int64_t promote = 0)
+                        int64_t bucket                  = 1,
+                        int64_t promote                 = 0,
+                        const at::Tensor* token_count   = nullptr,
+                        int64_t ts_kv                   = 1)
 {
     auto flat           = lut_count.reshape({-1}).contiguous();
+    const auto tokens   = token_count == nullptr ? at::Tensor() : token_count->reshape({-1}).contiguous();
     const int64_t total = batch * nhead * q_tiles;
     TORCH_CHECK(flat.numel() == total, "lut_count.numel() must equal batch * heads * query_tiles");
     TORCH_CHECK(batch < 256 && nhead < 256 && q_tiles < 65536,
@@ -959,6 +970,8 @@ build_sorted_work_table(const at::Tensor& lut_count,
         rank_and_pack_work_table_kernel<<<grid, dim3(kWorkTableSortThreads), 0, stream>>>(
             table.data_ptr<int32_t>(),
             flat.data_ptr<int32_t>(),
+            tokens.defined() ? tokens.data_ptr<int32_t>() : nullptr,
+            static_cast<int32_t>(ts_kv),
             static_cast<int32_t>(total),
             static_cast<int32_t>(q_tiles),
             static_cast<int32_t>(nhead),
@@ -970,6 +983,8 @@ build_sorted_work_table(const at::Tensor& lut_count,
 
     // Past the LDS staging limit, defer the sort to ATen and pack separately. A stable sort keeps
     // the tie behaviour identical to the fused path.
+    if(tokens.defined())
+        flat = (flat + at::floor_divide(tokens + (ts_kv - 1), ts_kv)).to(at::kInt);
     at::Tensor permutation;
     if(order == WorkOrder::Raster)
         permutation = at::arange(total, flat.options().dtype(at::kLong));
@@ -2449,18 +2464,17 @@ void fmha_v4_fwd_sol3(const at::Tensor& q,
     if(use_sorted)
     {
         // A row's work is its exact blocks plus its gathered keys, a KV tile's worth at a time.
-        const auto work = (count + at::floor_divide(t_count + (cfg.ts_kv - 1), cfg.ts_kv))
-                              .to(at::kInt)
-                              .contiguous();
         const WorkOrder order = work_order(cfg.ts_qo);
         const int64_t bucket  = (kv_tiles + kSolSortLevels - 1) / kSolSortLevels;
-        work_table            = build_sorted_work_table(work,
+        work_table            = build_sorted_work_table(count,
                                              shapes.batch,
                                              shapes.nhead_q,
                                              q_tiles,
                                              order,
                                              bucket,
-                                             promote_count(order, kv_tiles));
+                                             promote_count(order, kv_tiles),
+                                             &t_count,
+                                             cfg.ts_kv);
     }
 
     const at::Tensor k_scale = launch_k_scale(cfg, k_descale);
