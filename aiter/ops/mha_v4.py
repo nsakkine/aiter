@@ -56,6 +56,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_v_fp8,
     quantize_v_fp8_e8m0,
     quantize_v_mxfp4_fp6_p,
+    quantize_v_mxfp4_fp6_p_fp8_e8m0,
     quantize_v_mxfp4_fp6_p_hd256,
     quantize_v_mxfp6,
     quantize_v_mxfp6_fp6_p,
@@ -3983,7 +3984,7 @@ def mha_v4_sol3(
         force_block_mask=force_block_mask,
         token_capacity=token_capacity,
         local_band=local_band,
-        v_absmax=fmt == AttentionFormat.MXFP6,
+        v_absmax=fmt in (AttentionFormat.MXFP6, AttentionFormat.MXFP4),
     )
     if recipe.kind == _RawRecipeKind.FP8:
         k_mean = _k_mean(k, recipe.kind)
@@ -4274,12 +4275,18 @@ def _sol3_mxfp4_inputs(
     Q, K and V are quantized as mha_v4_sol's MXFP4 row quantizes them, K less its smoothing
     shift, and the pooled K and V are the plan's block means through the same packers, each with
     E8M0 scales of its own. The token pass reads V from an FP8 copy with one power-of-two scale
-    per channel, since packed MXFP4 V cannot be gathered by key.
+    per channel, since packed MXFP4 V cannot be gathered by key. A plan routed with v_absmax has
+    V's channel maxima already, so one read of V writes both V images.
     """
     q_quantized, q_descale = quantize_mxfp4_q(q, mha_v4_q_multiplier(softmax_scale))
     k_raw, k_descale = quantize_mxfp4_k(k, k_mean)
-    v_raw, v_descale = quantize_v_mxfp4_fp6_p(v)
-    v_tok, v_tok_scale = quantize_v_fp8_e8m0(v)
+    if plan.get("v_absmax") is not None:
+        v_raw, v_descale, v_tok, v_tok_scale = quantize_v_mxfp4_fp6_p_fp8_e8m0(
+            v, plan["v_absmax"]
+        )
+    else:
+        v_raw, v_descale = quantize_v_mxfp4_fp6_p(v)
+        v_tok, v_tok_scale = quantize_v_fp8_e8m0(v)
     pooled_k = plan["mean_k"]
     if k_mean is not None:
         pooled_k = (pooled_k.float() - k_mean.float().unsqueeze(1)).to(torch.bfloat16)

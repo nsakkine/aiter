@@ -212,6 +212,17 @@ def _quantize_v_mxfp4_fp6_p_hip(
     """Pack MXFP4 V in the contraction order required by an FP6 P operand."""
 
 
+@compile_ops("module_mha_v4_quant", develop=True)
+def _quantize_v_mxfp4_fp6_p_fp8_hip(
+    out: Tensor,
+    scale: Tensor,
+    fp8_out: Tensor,
+    fp8_exponent: Tensor,
+    input: Tensor,
+) -> None:
+    """hd128 _quantize_v_mxfp4_fp6_p_hip that also writes FP8 V over power-of-two channel scales."""
+
+
 def _validate_bshd_hd128(input: Tensor, operation: str) -> tuple[int, int, int, int]:
     if input.dim() != 4 or not input.is_contiguous():
         raise ValueError(f"{operation} requires a contiguous BSHD input")
@@ -842,6 +853,44 @@ def _quantize_v_mxfp4_fp6_p_raw_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     return _mxfp4_v_buffers(input, batch, sequence, heads)
 
 
+def _check_v_block_absmax(block_absmax: Tensor, batch: int, heads: int) -> None:
+    if block_absmax.dim() != 3 or block_absmax.shape[0] != batch * heads:
+        raise ValueError(
+            f"block_absmax must be (batch * heads, blocks, 128), got {tuple(block_absmax.shape)}"
+        )
+
+
+@torch.library.custom_op(
+    "aiter::mha_v4_quantize_v_mxfp4_fp6_p_fp8_e8m0", mutates_args=()
+)
+def quantize_v_mxfp4_fp6_p_fp8_e8m0(
+    input: Tensor, block_absmax: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """quantize_v_mxfp4_fp6_p and quantize_v_fp8_e8m0 from one read of V.
+
+    `block_absmax` is as for quantize_v_mxfp6_fp6_p_fp8_e8m0. Returns the MXFP4 payload and
+    scale, then the FP8 V and its exponents, each as its own op returns them.
+    """
+    batch, sequence, heads, _ = _validate_bshd_hd128(
+        input, "FP6-P MXFP4 plus FP8 V quantization"
+    )
+    _check_v_block_absmax(block_absmax, batch, heads)
+    _, exponent = _v_fp8_channel_scale(block_absmax, batch, heads, power_of_two=True)
+    raw, scale = _mxfp4_v_buffers(input, batch, sequence, heads)
+    fp8 = torch.empty_like(input, dtype=dtypes.fp8)
+    _quantize_v_mxfp4_fp6_p_fp8_hip(raw, scale, fp8, exponent, input)
+    return raw, scale, fp8, exponent
+
+
+@quantize_v_mxfp4_fp6_p_fp8_e8m0.register_fake
+def _quantize_v_mxfp4_fp6_p_fp8_e8m0_fake(
+    input: Tensor, block_absmax: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    raw, scale = _quantize_v_mxfp4_fp6_p_raw_fake(input)
+    fp8, exponent = _quantize_v_fp8_e8m0_fake(input)
+    return raw, scale, fp8, exponent
+
+
 @torch.library.custom_op("aiter::mha_v4_quantize_v_mxfp6", mutates_args=())
 def quantize_v_mxfp6(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack hd128 BSHD V into MXFP6 data and E8M0 scale views."""
@@ -921,10 +970,7 @@ def quantize_v_mxfp6_fp6_p_fp8_e8m0(
     batch, sequence, heads, _ = _validate_bshd_hd128(
         input, "FP6-P MXFP6 plus FP8 V quantization"
     )
-    if block_absmax.dim() != 3 or block_absmax.shape[0] != batch * heads:
-        raise ValueError(
-            f"block_absmax must be (batch * heads, blocks, 128), got {tuple(block_absmax.shape)}"
-        )
+    _check_v_block_absmax(block_absmax, batch, heads)
     _, exponent = _v_fp8_channel_scale(block_absmax, batch, heads, power_of_two=True)
     tiles = mxfp6_v_tiles(sequence)
     head_stride = tiles * MHA_V4_MXFP6_V_TILE_BYTES

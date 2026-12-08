@@ -679,10 +679,14 @@ __device__ __forceinline__ int32_t mxfp4_v_token(const int32_t column)
            ((column & 0x08) << 1);
 }
 
+// With fp8_out, the same read of V also writes BSHD FP8 V scaled by 2^-(e - 127) for the biased
+// per-(batch, head, channel) exponent e in fp8_exponent; fp8_out is nullptr otherwise.
 template <typename DTYPE_I, bool FP6_P>
 __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
     uint8_t* __restrict__ out,
     uint8_t* __restrict__ scale,
+    opus::fp8_t* __restrict__ fp8_out,
+    uint8_t const* __restrict__ fp8_exponent,
     DTYPE_I const* __restrict__ input,
     const int32_t sequence,
     const int32_t heads,
@@ -706,14 +710,10 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
     const int32_t channel_lo    = channel_block * 32 + pair * 2;
     const int32_t channel_hi    = channel_lo + 1;
 
-    float values_lo[8];
-    float values_hi[8];
-    float abs_max_lo = 0.0f;
-    float abs_max_hi = 0.0f;
-#pragma unroll
-    for(int32_t i = 0; i < 8; ++i)
-    {
-        const int32_t column_in_block = token_slice * 8 + i;
+    // The block's 32 tokens are not contiguous under the FP6 P order, but each one's 32 channels
+    // are, so FP8 V is staged as tokens x channels and leaves in 16-byte row pieces.
+    __shared__ uint8_t fp8_tile[32 * 32];
+    auto token_of = [&](int32_t column_in_block) {
         const int32_t column = token_block * 32 + column_in_block;
         int32_t token_in_half = mxfp4_v_token(column);
         // An FP6 P operand consumes each 64-token half in a further-paired order.
@@ -722,7 +722,28 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
             token_in_half = (token_in_half & ~0x24) | ((token_in_half & 0x04) << 3) |
                             ((token_in_half & 0x20) >> 3);
         }
-        int32_t token = tile * 128 + token_half * 64 + token_in_half;
+        return tile * 128 + token_half * 64 + token_in_half;
+    };
+    // A power-of-two scale divides exactly, so multiplying by its inverse matches v / scale.
+    const int64_t exponent_base = batch_head * kHeadDim;
+    const float fp8_inv_lo =
+        fp8_out == nullptr
+            ? 0.0f
+            : __builtin_bit_cast(float, (254u - fp8_exponent[exponent_base + channel_lo]) << 23);
+    const float fp8_inv_hi =
+        fp8_out == nullptr
+            ? 0.0f
+            : __builtin_bit_cast(float, (254u - fp8_exponent[exponent_base + channel_hi]) << 23);
+
+    float values_lo[8];
+    float values_hi[8];
+    float abs_max_lo = 0.0f;
+    float abs_max_hi = 0.0f;
+#pragma unroll
+    for(int32_t i = 0; i < 8; ++i)
+    {
+        const int32_t column_in_block = token_slice * 8 + i;
+        int32_t token = token_of(column_in_block);
         const bool valid = token < sequence;
         token = valid ? token : sequence - 1;
         const int64_t input_base =
@@ -733,6 +754,13 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
         values_hi[i] = value_hi;
         abs_max_lo = fmaxf(abs_max_lo, fabsf(value_lo));
         abs_max_hi = fmaxf(abs_max_hi, fabsf(value_hi));
+        if(fp8_out != nullptr)
+        {
+            fp8_tile[column_in_block * 32 + pair * 2] =
+                __builtin_bit_cast(uint8_t, opus::cast<opus::fp8_t>(value_lo * fp8_inv_lo));
+            fp8_tile[column_in_block * 32 + pair * 2 + 1] =
+                __builtin_bit_cast(uint8_t, opus::cast<opus::fp8_t>(value_hi * fp8_inv_hi));
+        }
     }
     auto max_op = [](float a, float b) { return fmaxf(a, b); };
     abs_max_lo = multithread_reduce(abs_max_lo, max_op, 4);
@@ -792,6 +820,22 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
     {
         scale[scale_base] = scale_lo;
         scale[scale_base + 4] = scale_hi;
+    }
+
+    if(fp8_out != nullptr)
+    {
+        __syncthreads();
+        const int32_t row   = threadIdx.x / 2;
+        const int32_t half  = threadIdx.x % 2;
+        const int32_t token = token_of(row);
+        if(token < sequence)
+        {
+            *reinterpret_cast<uint4*>(
+                reinterpret_cast<uint8_t*>(fp8_out) +
+                ((static_cast<int64_t>(batch) * sequence + token) * heads + head) * kHeadDim +
+                channel_block * 32 + half * 16) =
+                *reinterpret_cast<const uint4*>(fp8_tile + row * 32 + half * 16);
+        }
     }
 }
 
@@ -1537,7 +1581,9 @@ template <bool FP6_P>
 void quantize_v_mxfp4_impl(aiter_tensor_t& out,
                            aiter_tensor_t& scale,
                            const aiter_tensor_t& input,
-                           int64_t head_split)
+                           int64_t head_split,
+                           opus::fp8_t* fp8_out             = nullptr,
+                           uint8_t const* fp8_exponent      = nullptr)
 {
     AITER_CHECK(get_gpu_arch() == "gfx950", "MXFP4 V quantization requires gfx950");
     AITER_CHECK(input.is_gpu(), "input must be on a GPU");
@@ -1574,6 +1620,8 @@ void quantize_v_mxfp4_impl(aiter_tensor_t& out,
         quantize_v_mxfp4_kernel<DTYPE_I, FP6_P><<<dim3(blocks), dim3(64), 0, stream>>>(
             reinterpret_cast<uint8_t*>(out.data_ptr()),
             reinterpret_cast<uint8_t*>(scale.data_ptr()),
+            fp8_out,
+            fp8_exponent,
             reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
             sequence,
             heads,
@@ -1596,6 +1644,31 @@ void quantize_v_mxfp4(aiter_tensor_t& out,
                       int64_t head_split)
 {
     quantize_v_mxfp4_impl<false>(out, scale, input, head_split);
+}
+
+void quantize_v_mxfp4_fp6_p_fp8(aiter_tensor_t& out,
+                                aiter_tensor_t& scale,
+                                aiter_tensor_t& fp8_out,
+                                const aiter_tensor_t& fp8_exponent,
+                                const aiter_tensor_t& input)
+{
+    AITER_CHECK(fp8_out.dtype() == AITER_DTYPE_fp8 && fp8_out.is_contiguous(),
+                "fp8_out must be contiguous fp8");
+    AITER_CHECK(fp8_out.dim() == 4 && fp8_out.device_id == input.device_id &&
+                    fp8_out.size(0) == input.size(0) && fp8_out.size(1) == input.size(1) &&
+                    fp8_out.size(2) == input.size(2) && fp8_out.size(3) == kHeadDim,
+                "fp8_out must match input's BSHD shape and device");
+    AITER_CHECK(fp8_exponent.dtype() == AITER_DTYPE_u8 && fp8_exponent.is_contiguous() &&
+                    fp8_exponent.device_id == input.device_id,
+                "fp8_exponent must be contiguous uint8 on input's device");
+    AITER_CHECK(fp8_exponent.numel() == input.size(0) * input.size(2) * kHeadDim,
+                "fp8_exponent must hold one byte per (batch, head, channel)");
+    quantize_v_mxfp4_impl<true>(out,
+                                scale,
+                                input,
+                                1,
+                                reinterpret_cast<opus::fp8_t*>(fp8_out.data_ptr()),
+                                reinterpret_cast<uint8_t const*>(fp8_exponent.data_ptr()));
 }
 
 void k_smooth_mean(aiter_tensor_t& out,
