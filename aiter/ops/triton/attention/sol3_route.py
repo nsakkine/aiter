@@ -51,7 +51,7 @@ _CLASSIFY_FALLBACK = triton.Config(
 _KSTATS_SPLITS = 16
 _KSTATS_TILE = 16
 _FINALIZE_FALLBACK = triton.Config({"BLOCK_B": 256}, num_warps=4)
-_CUT_TILE = (128, 32)
+_CUT_TILE = (8, 32)
 _SCAN_TILE = 1024
 
 
