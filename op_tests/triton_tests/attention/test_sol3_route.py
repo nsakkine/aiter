@@ -96,7 +96,36 @@ def _reference_blocks(q, k, v, beta1, beta2, scale, BM, BN):
 
 
 def _reference_tokens(qm, k, mixed, beta3, scale, BN):
-    """Selected keys (num_q_tiles, seqlen_k) inside the given Mixed blocks."""
+    """
+    Selected keys (num_q_tiles, seqlen_k) inside the given Mixed blocks, against the cut from
+    block statistics: exact block mean scores, and per-channel block variances scaled by the
+    covariance ratio sampled over every 16th whole block, or at least 32 of them.
+    """
+    s2 = scale * LOG2E
+    kb, n, valid = _blocks(k, BN)
+    kc = kb.sum(1) / n[:, None]
+    kvar = (((kb - kc[:, None]) ** 2) * valid).sum(1) / n[:, None]
+    qb = qm.bfloat16().float()
+    whole = k.shape[0] // BN
+    sampled = torch.arange(0, whole, min(16, max(1, whole // 32)), device=k.device)
+    centered = (kb[sampled] - kc[sampled, None]).bfloat16().float().flatten(0, 1)
+    num = ((qb @ centered.T) ** 2).sum(1)
+    den = BN * ((qm * qm) @ kvar[sampled].sum(0))
+    ratio = torch.where(den > 0, num / den, 1.0)
+    proxy = s2 * (qm @ kc.T)
+    var_j = s2 * s2 * ratio[:, None] * ((qm * qm) @ kvar.T)
+    w = mixed * n[None, :]
+    cnt = w.sum(1)
+    mean = (w * proxy).sum(1) / cnt.clamp_min(1)
+    ex2 = (w * ((proxy - mean[:, None]) ** 2 + var_j)).sum(1) / cnt.clamp_min(1)
+    cut = torch.where(cnt > 0, mean + beta3 * torch.sqrt(ex2 + 1e-6), math.inf)
+    score = s2 * (qb @ k.float().T)
+    elig = mixed[:, torch.arange(k.shape[0], device=k.device) // BN]
+    return elig & (score > cut[:, None])
+
+
+def _exact_tokens(qm, k, mixed, beta3, scale, BN):
+    """Selected keys against the cut from the moments of every eligible key's score."""
     score = scale * LOG2E * (qm.bfloat16().float() @ k.float().T)
     elig = mixed[:, torch.arange(k.shape[0], device=k.device) // BN]
     cnt = elig.sum(1).float()
@@ -171,6 +200,29 @@ def test_token_selection_matches_reference(
         eligible += mixed.sum().item() * block_n
     assert selected.any()
     assert flips <= 1e-4 * eligible, f"{flips} of {eligible} eligible keys differ"
+
+
+@pytest.mark.parametrize("block_n", BLOCK_NS)
+@pytest.mark.parametrize("batch,seqlen_q,seqlen_k,nhead_q,nhead_kv", SHAPES)
+def test_token_cut_tracks_exact_moments(
+    batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, block_n
+):
+    """The cut from block statistics selects close to the cut from every key's score."""
+    q, k, v = _operands(batch, seqlen_q, seqlen_k, nhead_q, nhead_kv, seed=1)
+    plan = sol3_prepare(q, k, v, BLOCK_N=block_n, token_capacity=q.numel())
+    selected = _selected(plan, seqlen_k)
+    nq = plan["num_q_tiles"]
+    scale = q.shape[-1] ** -0.5
+    flips = chosen = 0
+    for b, h, qh, kh, vh in _per_head(q, k, v):
+        _, _, qm = _reference_blocks(
+            qh, kh, vh, 1.9, 0.0, scale, SOL3_TS_QO, block_n
+        )
+        exact = _exact_tokens(qm, kh, plan["mixed_mask"][b, h], 1.125, scale, block_n)
+        w = (b * q.shape[2] + h) * nq
+        flips += (exact != selected[w : w + nq]).sum().item()
+        chosen += exact.sum().item()
+    assert flips <= 0.1 * chosen, f"{flips} flips against {chosen} exactly selected keys"
 
 
 @pytest.mark.parametrize("block_n", BLOCK_NS)

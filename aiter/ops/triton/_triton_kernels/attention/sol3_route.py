@@ -4,9 +4,11 @@
 """
 Triton kernels of Sol^3 routing. The block level classifies each (query tile, KV block) pair as
 Full, Mixed or Pure from pooled statistics. The token level scores each query tile's mean against
-the individual keys of its Mixed blocks; one kernel serves its two passes, so the select pass
-chooses exactly from the keys the moments pass measured. The finalize kernel writes the kernel
-inputs from both levels.
+the individual keys of its Mixed blocks and keeps those above a cut, the mean plus beta3 standard
+deviations of those scores. The cut's moments come from the block level too: a block's mean score
+is exact from its pooled key mean, and its spread follows from the per-channel key variances
+scaled by a per-row correction for cross-channel key covariance, sampled from a subset of the
+blocks. The finalize kernel writes the kernel inputs from both levels.
 """
 
 import triton
@@ -15,13 +17,14 @@ import triton.language as tl
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
-SOL3_PASS_MOMENTS = 0
-SOL3_PASS_SELECT = 1
 SOL3_CLASSIFY_RISK = 0
 SOL3_CLASSIFY_DECIDE = 1
 
 _sol3_kstats_kernel_repr = make_kernel_repr(
     "_sol3_kstats_kernel", ["BLOCK_N", "BLOCK_J", "HEAD_DIM"]
+)
+_sol3_ratio_kernel_repr = make_kernel_repr(
+    "_sol3_ratio_kernel", ["BLOCK_I", "BLOCK_N", "HEAD_DIM"]
 )
 _sol3_classify_kernel_repr = make_kernel_repr(
     "_sol3_classify_kernel",
@@ -41,7 +44,7 @@ _sol3_classify_kernel_repr = make_kernel_repr(
 )
 _sol3_token_kernel_repr = make_kernel_repr(
     "_sol3_token_kernel",
-    ["PASS", "BLOCK_I", "BLOCK_T", "CHUNKS", "BLOCK_N", "HEAD_DIM", "NUM_XCDS"],
+    ["BLOCK_I", "BLOCK_T", "CHUNKS", "BLOCK_N", "HEAD_DIM", "NUM_XCDS"],
 )
 _sol3_cut_kernel_repr = make_kernel_repr("_sol3_cut_kernel", ["BLOCK_W", "BLOCK_S"])
 _sol3_scan_kernel_repr = make_kernel_repr("_sol3_scan_kernel", ["BLOCK_W"])
@@ -66,7 +69,10 @@ def _sol3_block_scores(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    """(pooled keys [J, D], proxy [R, J], risk [R, J]) of one chunk of KV blocks."""
+    """
+    (proxy [R, J], risk [R, J], key term [R, J], block lengths [J]) of one chunk of KV blocks.
+    The key term is risk_scale * sum_d q_d^2 kvar_d.
+    """
     dims = tl.arange(0, HEAD_DIM)
     off = blocks[:, None].to(tl.int64) * stride_t + dims[None, :]
     kc = tl.load(k_base + off, mask=ok[:, None], other=0.0)
@@ -77,7 +83,7 @@ def _sol3_block_scores(
     block_len = tl.minimum(seqlen_k - blocks * BLOCK_N, BLOCK_N).to(tl.float32)
     v_std = tl.sqrt(tl.sum(vv, 1) / HEAD_DIM)
     v_spread = tl.log2(block_len * tl.maximum(v_std, 1e-6))
-    return kc, proxy, proxy + v_spread[None, :] + kterm
+    return proxy, proxy + v_spread[None, :] + kterm, kterm, block_len
 
 
 @triton.jit(repr=_sol3_kstats_kernel_repr)
@@ -138,6 +144,89 @@ def _sol3_kstats_kernel(
     tl.store(base + 3 * HEAD_DIM, tl.where(dims == 0, tl.sum(accv, 0), 0.0))
 
 
+@triton.jit(repr=_sol3_ratio_kernel_repr)
+def _sol3_ratio_kernel(
+    qm_ptr,
+    k_ptr,
+    km_ptr,
+    kvar_ptr,
+    part_ptr,
+    num_q_tiles,
+    rows_per_kv_head,
+    nheads_q,
+    nheads_kv,
+    sample_stride,
+    num_sampled,
+    sampled_per_split,
+    num_splits,
+    stride_qm_b,
+    stride_qm_t,
+    stride_qm_h,
+    stride_k_b,
+    stride_k_s,
+    stride_k_h,
+    stride_km_b,
+    stride_km_t,
+    stride_km_h,
+    BLOCK_I: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """
+    Program (row group, split, b * nheads_kv + kv head) measures, for BLOCK_I work items of one KV
+    head, how far the per-channel key variances understate the spread of their scores: over the
+    sampled KV blocks j = i * sample_stride, i in the split's range of num_sampled, it sums
+    sum_t (qbar . (k_t - kmean_j))^2 over the block's keys, and BLOCK_N * sum_d qbar_d^2 kvar_jd.
+    Every sampled block is whole. Writes the two sums to part (items, num_splits, 2) fp32.
+
+    qm is fp32 (batch, num_q_tiles, nheads_q, d) query tile means; km and kvar are fp32 (batch,
+    num_kv_blocks, nheads_kv, d) with one set of strides.
+    """
+    row_group = tl.program_id(0)
+    split = tl.program_id(1)
+    bkv = tl.program_id(2)
+    b = bkv // nheads_kv
+    hk = bkv % nheads_kv
+    group = nheads_q // nheads_kv
+    rows = row_group * BLOCK_I + tl.arange(0, BLOCK_I)
+    row_ok = rows < rows_per_kv_head
+    head = hk * group + rows // num_q_tiles
+    tile = rows % num_q_tiles
+    items = bkv.to(tl.int64) * rows_per_kv_head + rows
+    dims = tl.arange(0, HEAD_DIM)
+    q = tl.load(
+        qm_ptr
+        + b.to(tl.int64) * stride_qm_b
+        + (tile.to(tl.int64) * stride_qm_t + head.to(tl.int64) * stride_qm_h)[:, None]
+        + dims[None, :],
+        mask=row_ok[:, None],
+        other=0.0,
+    )
+    qb = q.to(tl.bfloat16)
+    k_base = k_ptr + b.to(tl.int64) * stride_k_b + hk.to(tl.int64) * stride_k_h
+    kv_off = b.to(tl.int64) * stride_km_b + hk.to(tl.int64) * stride_km_h
+    toks = tl.arange(0, BLOCK_N)
+    num = tl.zeros([BLOCK_I, BLOCK_N], dtype=tl.float32)
+    kvs = tl.zeros([HEAD_DIM], dtype=tl.float32)
+    start = split * sampled_per_split
+    end = tl.minimum(start + sampled_per_split, num_sampled)
+    for i in range(start, end):
+        j = i * sample_stride
+        kb = tl.load(
+            k_base
+            + (j * BLOCK_N + toks)[:, None].to(tl.int64) * stride_k_s
+            + dims[None, :]
+        )
+        km = tl.load(km_ptr + kv_off + j * stride_km_t + dims)
+        kc = (kb.to(tl.float32) - km[None, :]).to(tl.bfloat16)
+        d = tl.dot(qb, tl.trans(kc))
+        num += d * d
+        kvs += tl.load(kvar_ptr + kv_off + j * stride_km_t + dims)
+    base = part_ptr + (items * num_splits + split) * 2
+    tl.store(base, tl.sum(num, 1), mask=row_ok)
+    tl.store(base + 1, BLOCK_N * tl.sum(q * q * kvs[None, :], 1), mask=row_ok)
+
+
 @triton.jit(repr=_sol3_classify_kernel_repr)
 def _sol3_classify_kernel(
     qm_ptr,
@@ -151,11 +240,14 @@ def _sol3_classify_kernel(
     mixed_ptr,
     shift_ptr,
     qbar_ptr,
+    ratio_ptr,
+    stats_ptr,
     seqlen_k,
     num_q_tiles,
     num_kv_blocks,
     num_splits,
     num_spans,
+    num_ratio_splits,
     rows_per_kv_head,
     nheads_q,
     nheads_kv,
@@ -199,6 +291,12 @@ def _sol3_classify_kernel(
     num_spans, 2), and PASS CLASSIFY_DECIDE reads them. PASS CLASSIFY_DECIDE writes full and mixed
     bool (items, num_kv_blocks), Mixed excluding Full, and from span 0 the row's mean block score
     to shift (items) fp32 and its query mean to qbar (items, d) bf16.
+
+    PASS CLASSIFY_DECIDE also writes the moments of the row's token scores over its Mixed blocks
+    to stats (items, num_spans, 3) fp32: the key count, the sum of the block scores about shift,
+    and the sum of their squares plus the block variances, all weighted by block length. A block's
+    variance is its key term scaled by the row's covariance ratio from ratio, the
+    _sol3_ratio_kernel output (items, num_ratio_splits, 2).
     """
     pid = remap_xcd(tl.program_id(0), num_programs, NUM_XCDS)
     row_group = pid % num_row_groups
@@ -280,6 +378,21 @@ def _sol3_classify_kernel(
                 q.to(tl.bfloat16),
                 mask=row_ok[:, None],
             )
+        rsplits = tl.arange(0, 16)
+        rnum = tl.zeros([BLOCK_R, 16], dtype=tl.float32)
+        rden = tl.zeros([BLOCK_R, 16], dtype=tl.float32)
+        for s0 in range(0, num_ratio_splits, 16):
+            ratio_ok = row_ok[:, None] & (s0 + rsplits < num_ratio_splits)[None, :]
+            ratio_off = (items[:, None] * num_ratio_splits + s0 + rsplits[None, :]) * 2
+            rnum += tl.load(ratio_ptr + ratio_off, mask=ratio_ok, other=0.0)
+            rden += tl.load(ratio_ptr + ratio_off + 1, mask=ratio_ok, other=0.0)
+        rn = tl.sum(rnum, 1)
+        rd = tl.sum(rden, 1)
+        # The key term carries risk_scale; a block's score variance carries score_scale^2.
+        var_scale = tl.where(rd > 0, rn / rd, 1.0) * (s2 * s2 / rs)
+        m_n = tl.zeros([BLOCK_R], dtype=tl.float32)
+        m_1 = tl.zeros([BLOCK_R], dtype=tl.float32)
+        m_2 = tl.zeros([BLOCK_R], dtype=tl.float32)
     else:
         r1 = tl.zeros([BLOCK_R], dtype=tl.float32)
         r2 = tl.zeros([BLOCK_R], dtype=tl.float32)
@@ -287,7 +400,7 @@ def _sol3_classify_kernel(
     for c in range(CHUNKS):
         blocks = (span * CHUNKS + c) * BLOCK_J + tl.arange(0, BLOCK_J)
         ok = blocks < num_kv_blocks
-        _, proxy, risk = _sol3_block_scores(
+        proxy, risk, kterm, block_len = _sol3_block_scores(
             q,
             q2,
             k_base,
@@ -322,10 +435,20 @@ def _sol3_classify_kernel(
             mixed = ~full & (risk >= risk_cut[:, None])
             tl.store(full_ptr + off, full, mask=tile_ok)
             tl.store(mixed_ptr + off, mixed, mask=tile_ok)
+            w = tl.where(mixed & tile_ok, block_len[None, :], 0.0)
+            x = proxy - mu[:, None]
+            m_n += tl.sum(w, 1)
+            m_1 += tl.sum(w * x, 1)
+            m_2 += tl.sum(w * (x * x + var_scale[:, None] * kterm), 1)
     if PASS == 0:
         base = risk_ptr + (items * num_spans + span) * 2
         tl.store(base, r1, mask=row_ok)
         tl.store(base + 1, r2, mask=row_ok)
+    else:
+        base = stats_ptr + (items * num_spans + span) * 3
+        tl.store(base, m_n, mask=row_ok)
+        tl.store(base + 1, m_1, mask=row_ok)
+        tl.store(base + 2, m_2, mask=row_ok)
 
 
 @triton.jit(repr=_sol3_token_kernel_repr)
@@ -333,8 +456,7 @@ def _sol3_token_kernel(
     qbar_ptr,
     k_ptr,
     mixed_ptr,
-    row_ptr,
-    stats_ptr,
+    cut_ptr,
     count_ptr,
     bits_ptr,
     seqlen_k,
@@ -348,7 +470,6 @@ def _sol3_token_kernel(
     stride_k_s,
     stride_k_h,
     score_scale,
-    PASS: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_T: tl.constexpr,
     CHUNKS: tl.constexpr,
@@ -362,11 +483,9 @@ def _sol3_token_kernel(
     q tile) in launch order, so the items of one KV head are contiguous. The grid is 1D with row
     groups fastest, remapped so that the programs that read the same keys share an XCD.
 
-    qbar is bf16 (items, HEAD_DIM). mixed is bool (items, num_kv_blocks). row is fp32 (items):
-    the score shift in PASS 0 and the cut in PASS 1.
-    PASS 0 writes each row's eligible key count and the sums of the shifted scores and of their
-    squares to stats (items, num_spans, 3). PASS 1 writes, per block, the number of keys above the
-    cut to count (items, num_kv_blocks) and their bit mask to bits (items, num_kv_blocks, WORDS)
+    qbar is bf16 (items, HEAD_DIM). mixed is bool (items, num_kv_blocks). cut is fp32 (items).
+    Writes, per block, the number of Mixed-block keys above the cut to count (items,
+    num_kv_blocks) and their bit mask to bits (items, num_kv_blocks, WORDS)
     int32, bit t of word w for key block * BLOCK_N + w * BLOCK_N / WORDS + t, where
     WORDS = max(2, BLOCK_N / 32). Every chunk reads its keys, Mixed blocks or not: a branch on the
     Mixed flags would stall each chunk's key load behind its flag load, and some row of a group
@@ -391,18 +510,13 @@ def _sol3_token_kernel(
     )
     k_base = k_ptr + b.to(tl.int64) * stride_k_b + hk.to(tl.int64) * stride_k_h
     mixed_row = mixed_ptr + items * num_kv_blocks
-    row_value = tl.load(row_ptr + items, mask=row_ok, other=0.0)
+    cut = tl.load(cut_ptr + items, mask=row_ok, other=0.0)
     WORDS: tl.constexpr = max(2, BLOCK_N // 32)
     WORD_BITS: tl.constexpr = BLOCK_N // WORDS
     lane_bit = tl.full([WORD_BITS], 1, tl.int32) << tl.arange(0, WORD_BITS)
     # Under torch.compile score_scale arrives as fp64.
     scale = score_scale.to(tl.float32)
 
-    # PASS 0 sums per element and reduces once after the span: a row reduction per tile costs more
-    # than the tile's dot. The count is per block, from the Mixed flags and the block lengths.
-    cnt = tl.zeros([BLOCK_I], dtype=tl.float32)
-    s1 = tl.zeros([BLOCK_I, BLOCK_T], dtype=tl.float32)
-    s2 = tl.zeros([BLOCK_I, BLOCK_T], dtype=tl.float32)
     for c in range(CHUNKS):
         chunk = span * CHUNKS + c
         blocks = chunk * NB + tl.arange(0, NB)
@@ -425,39 +539,23 @@ def _sol3_token_kernel(
             )
             & tok_ok[None, :]
         )
-        if PASS == 0:
-            x = tl.where(elig, score - row_value[:, None], 0.0)
-            block_len = tl.minimum(tl.maximum(seqlen_k - blocks * BLOCK_N, 0), BLOCK_N)
-            cnt += tl.sum(
-                (tile_mixed != 0).to(tl.float32) * block_len[None, :].to(tl.float32),
-                1,
-            )
-            s1 += x
-            s2 += x * x
-        else:
-            chosen = tl.reshape(
-                (elig & (score > row_value[:, None])).to(tl.int32),
-                [BLOCK_I, NB, BLOCK_N],
-            )
-            tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
-            tl.store(count_ptr + tile_off, tl.sum(chosen, 2), mask=tile_ok)
-            words = tl.sum(
-                tl.reshape(chosen, [BLOCK_I, NB, WORDS, WORD_BITS])
-                * lane_bit[None, None, None, :],
-                3,
-            )
-            word_idx = tl.arange(0, WORDS)[None, None, :]
-            tl.store(
-                bits_ptr + tile_off[:, :, None] * WORDS + word_idx,
-                words,
-                mask=tile_ok[:, :, None],
-            )
-
-    if PASS == 0:
-        base = stats_ptr + (items * num_spans + span) * 3
-        tl.store(base, cnt, mask=row_ok)
-        tl.store(base + 1, tl.sum(s1, 1), mask=row_ok)
-        tl.store(base + 2, tl.sum(s2, 1), mask=row_ok)
+        chosen = tl.reshape(
+            (elig & (score > cut[:, None])).to(tl.int32),
+            [BLOCK_I, NB, BLOCK_N],
+        )
+        tile_off = items[:, None] * num_kv_blocks + blocks[None, :]
+        tl.store(count_ptr + tile_off, tl.sum(chosen, 2), mask=tile_ok)
+        words = tl.sum(
+            tl.reshape(chosen, [BLOCK_I, NB, WORDS, WORD_BITS])
+            * lane_bit[None, None, None, :],
+            3,
+        )
+        word_idx = tl.arange(0, WORDS)[None, None, :]
+        tl.store(
+            bits_ptr + tile_off[:, :, None] * WORDS + word_idx,
+            words,
+            mask=tile_ok[:, :, None],
+        )
 
 
 @triton.jit(repr=_sol3_cut_kernel_repr)
@@ -472,7 +570,7 @@ def _sol3_cut_kernel(
     BLOCK_S: tl.constexpr,
 ):
     """
-    Each row's token cut from the moments pass: shift + mean + beta3 * std of its eligible
+    Each row's token cut from classify's moments: shift + mean + beta3 * std of its eligible
     scores, or +inf for a row with none. stats is fp32 (items, num_spans, 3).
     """
     items = tl.program_id(0) * BLOCK_W + tl.arange(0, BLOCK_W)

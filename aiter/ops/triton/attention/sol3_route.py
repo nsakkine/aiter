@@ -17,12 +17,11 @@ import triton
 from aiter.ops.triton._triton_kernels.attention.sol3_route import (
     SOL3_CLASSIFY_DECIDE,
     SOL3_CLASSIFY_RISK,
-    SOL3_PASS_MOMENTS,
-    SOL3_PASS_SELECT,
     _sol3_classify_kernel,
     _sol3_cut_kernel,
     _sol3_finalize_kernel,
     _sol3_kstats_kernel,
+    _sol3_ratio_kernel,
     _sol3_scan_kernel,
     _sol3_token_kernel,
 )
@@ -49,6 +48,12 @@ _CLASSIFY_FALLBACK = triton.Config(
 # KV block splits of the pooled-key statistics, and the blocks each split sums at a time.
 _KSTATS_SPLITS = 16
 _KSTATS_TILE = 16
+# The covariance ratio samples every 16th whole KV block, but at least 32 of them where there are:
+# the token cut is no closer to the one from every key's score with denser sampling, but drifts
+# from it with fewer samples. SPLIT_KEYS is the sampled keys per program.
+_RATIO_STRIDE = 16
+_RATIO_MIN_SAMPLES = 32
+_RATIO_FALLBACK = triton.Config({"BLOCK_I": 64, "SPLIT_KEYS": 512}, num_warps=4)
 _FINALIZE_FALLBACK = triton.Config({"BLOCK_B": 128, "SPLIT": 256}, num_warps=2)
 # The widest slice of a work item's earlier blocks the finalize kernel sums at a time.
 _FINALIZE_PREFIX_TILE = 2048
@@ -75,6 +80,14 @@ def _classify_tile() -> tuple[int, int, int, int]:
     config = _config("_sol3_classify_kernel", _CLASSIFY_FALLBACK)
     kw = config.kwargs
     return kw["BLOCK_R"], kw["BLOCK_J"], kw["CHUNKS"], config.num_warps
+
+
+@torch.compiler.assume_constant_result
+def _ratio_tile() -> tuple[int, int, int]:
+    """(BLOCK_I, SPLIT_KEYS, num_warps), read eagerly under torch.compile."""
+    config = _config("_sol3_ratio_kernel", _RATIO_FALLBACK)
+    kw = config.kwargs
+    return kw["BLOCK_I"], kw["SPLIT_KEYS"], config.num_warps
 
 
 @torch.compiler.assume_constant_result
@@ -118,7 +131,11 @@ def sol3_prepare(
        plus its second-order key term, is below the row mean of the risk plus beta2 times its
        standard deviation. Every other block is Mixed.
     3. Inside Mixed blocks, the keys whose score s * bf16(q_i) . k_t exceeds the mean plus beta3
-       times the standard deviation over the row's Mixed keys are computed exactly.
+       times the standard deviation over the row's Mixed keys are computed exactly. The mean is
+       exact, from the key means. Each Mixed block's score variance is estimated as
+       s^2 * sum_d q_id^2 kvar_jd times a per-row ratio for cross-channel key covariance,
+       sum_t (bf16(q_i) . (k_t - k_j))^2 / sum_j n_j sum_d q_id^2 kvar_jd over every 16th
+       whole block, or more densely to sample at least 32 blocks.
 
     The kernel computes Full blocks and the selected keys exactly, and adds one pooled key per
     other block, weighted by the number of its keys not computed exactly.
@@ -324,6 +341,42 @@ def _sol3_prepare(
     )
     q_mean, _ = sol_attn_pool(q, BLOCK_M, torch.float32)
 
+    ratio_i, ratio_keys, ratio_warps = _ratio_tile()
+    sampled_per_split = max(1, ratio_keys // BLOCK_N)
+    whole_blocks = seqlen_k // BLOCK_N
+    sample_stride = min(_RATIO_STRIDE, max(1, whole_blocks // _RATIO_MIN_SAMPLES))
+    num_sampled = triton.cdiv(whole_blocks, sample_stride)
+    ratio_splits = max(1, triton.cdiv(num_sampled, sampled_per_split))
+    ratio = torch.empty((num_items, ratio_splits, 2), dtype=torch.float32, device=dev)
+    _sol3_ratio_kernel[(triton.cdiv(rows, ratio_i), ratio_splits, batch * nhead_kv)](
+        q_mean,
+        k,
+        k_mean,
+        k_var,
+        ratio,
+        num_q_tiles,
+        rows,
+        nhead_q,
+        nhead_kv,
+        sample_stride,
+        num_sampled,
+        sampled_per_split,
+        ratio_splits,
+        q_mean.stride(0),
+        q_mean.stride(1),
+        q_mean.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k_mean.stride(0),
+        k_mean.stride(1),
+        k_mean.stride(2),
+        BLOCK_I=ratio_i,
+        BLOCK_N=BLOCK_N,
+        HEAD_DIM=head_dim,
+        num_warps=ratio_warps,
+    )
+
     full = torch.empty((num_items, num_kv_blocks), dtype=torch.bool, device=dev)
     mixed = torch.empty_like(full)
     shift = torch.empty(num_items, dtype=torch.float32, device=dev)
@@ -364,6 +417,7 @@ def _sol3_prepare(
         dtype=torch.float32,
         device=dev,
     )
+    stats = torch.empty((num_items, classify_spans, 3), dtype=torch.float32, device=dev)
 
     classify_groups = triton.cdiv(rows, block_r)
     classify_programs = classify_groups * classify_spans * batch * nhead_kv
@@ -382,11 +436,14 @@ def _sol3_prepare(
             mixed,
             shift,
             qbar,
+            ratio,
+            stats,
             seqlen_k,
             num_q_tiles,
             num_kv_blocks,
             splits,
             classify_spans,
+            ratio_splits,
             rows,
             nhead_q,
             nhead_kv,
@@ -432,7 +489,6 @@ def _sol3_prepare(
     # A second stage's key prefetch costs a 128-key tile more occupancy than it hides.
     token_stages = 1 if block_t >= 128 else 2
     num_spans = triton.cdiv(seqlen_k, block_t * chunks)
-    stats = torch.empty((num_items, num_spans, 3), dtype=torch.float32, device=dev)
     counts = torch.empty((num_items, num_kv_blocks), dtype=torch.int32, device=dev)
     bits = torch.empty(
         (num_items, num_kv_blocks, max(2, BLOCK_N // 32)), dtype=torch.int32, device=dev
@@ -442,45 +498,39 @@ def _sol3_prepare(
     token_groups = triton.cdiv(rows, block_i)
     token_programs = token_groups * num_spans * batch * nhead_kv
 
-    def launch(pass_id, row_value):
-        _sol3_token_kernel[(token_programs,)](
-            qbar,
-            k,
-            mixed,
-            row_value,
-            stats,
-            counts,
-            bits,
-            seqlen_k,
-            rows,
-            num_kv_blocks,
-            num_spans,
-            nhead_kv,
-            token_groups,
-            token_programs,
-            k.stride(0),
-            k.stride(1),
-            k.stride(2),
-            s2,
-            PASS=pass_id,
-            BLOCK_I=block_i,
-            BLOCK_T=block_t,
-            CHUNKS=chunks,
-            BLOCK_N=BLOCK_N,
-            HEAD_DIM=head_dim,
-            NUM_XCDS=num_xcds,
-            num_warps=num_warps,
-            num_stages=token_stages,
-        )
-
-    # Scores are summed about the row's mean block score, which keeps the sum of squares from
-    # cancelling for a row whose scores sit far from zero.
-    launch(SOL3_PASS_MOMENTS, shift)
+    # Classify sums the block scores about the row's mean block score, which keeps the sum of
+    # squares from cancelling for a row whose scores sit far from zero.
     cut_w, cut_s = _CUT_TILE
     _sol3_cut_kernel[(triton.cdiv(num_items, cut_w),)](
-        stats, shift, cut, num_items, num_spans, beta3, BLOCK_W=cut_w, BLOCK_S=cut_s
+        stats, shift, cut, num_items, classify_spans, beta3, BLOCK_W=cut_w, BLOCK_S=cut_s
     )
-    launch(SOL3_PASS_SELECT, cut)
+    _sol3_token_kernel[(token_programs,)](
+        qbar,
+        k,
+        mixed,
+        cut,
+        counts,
+        bits,
+        seqlen_k,
+        rows,
+        num_kv_blocks,
+        num_spans,
+        nhead_kv,
+        token_groups,
+        token_programs,
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        s2,
+        BLOCK_I=block_i,
+        BLOCK_T=block_t,
+        CHUNKS=chunks,
+        BLOCK_N=BLOCK_N,
+        HEAD_DIM=head_dim,
+        NUM_XCDS=num_xcds,
+        num_warps=num_warps,
+        num_stages=token_stages,
+    )
 
     total = counts.sum(dim=-1, dtype=torch.int32)
     token_count = torch.empty(num_items, dtype=torch.int32, device=dev)
