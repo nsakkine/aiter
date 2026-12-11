@@ -41,6 +41,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_fp8_rotated,
     quantize_fp8_under_scale,
     quantize_int8,
+    quantize_int8_under_scale,
     quantize_mxfp4_k,
     quantize_mxfp4_k_hd256,
     quantize_mxfp4_q,
@@ -109,6 +110,7 @@ __all__ = (
     "quantize_fp8_rotated",
     "quantize_fp8_under_scale",
     "quantize_int8",
+    "quantize_int8_under_scale",
     "quantize_mxfp4_k",
     "quantize_mxfp4_k_hd256",
     "quantize_mxfp4_q",
@@ -3916,6 +3918,7 @@ def mha_v4_sol3(
     q_scale_mode: Optional[AttentionScaleMode] = None,  # noqa: UP045
     k_scale_mode: Optional[AttentionScaleMode] = None,  # noqa: UP045
     v_scale_mode: Optional[AttentionScaleMode] = None,  # noqa: UP045
+    v_format: Optional[AttentionFormat] = None,  # noqa: UP045
 ) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
     """Route BF16 BSHD operands with Sol^3 and run non-causal Sol^3 MHA v4 (mode 4).
 
@@ -3941,6 +3944,11 @@ def mha_v4_sol3(
     copy with one power-of-two scale per channel (quantize_v_fp8_e8m0), since packed MX V cannot
     be gathered by key.
 
+    ``v_format``, when given, is V's format where it differs from Q's and K's: FP8 under a BF16
+    ``qkv_format`` is BF16/FP8, and under INT8 it is i8fp8. Both quantize V per tensor and pool
+    it under V's scale; i8fp8's Q and K are quantized per tensor as mha_v4_sol does, K less its
+    smoothing shift, and its pooled K takes K's shift and scale.
+
     ``force_block_mask`` (bool, broadcastable to (batch, heads, query tiles, KV blocks)) names
     blocks to compute exactly whatever the routing selects, for example a frozen selection or a
     minority modality. ``token_capacity`` bounds the selected keys over the whole call; a work
@@ -3951,26 +3959,23 @@ def mha_v4_sol3(
     """
     out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4_sol3")
     fmt = AttentionFormat(qkv_format)
-    if fmt not in (
-        AttentionFormat.BF16,
-        AttentionFormat.FP8_E4M3,
-        AttentionFormat.MXFP6,
-        AttentionFormat.MXFP4,
-    ):
+    v_fmt = fmt if v_format is None else AttentionFormat(v_format)
+    if (fmt, v_fmt) not in _SOL3_FORMATS:
         raise NotImplementedError(
-            f"Sol^3 MHA v4 has BF16, FP8, MXFP8, MXFP6 and MXFP4 rows only; got {fmt.name}"
+            "Sol^3 MHA v4 has BF16, BF16/FP8, FP8, i8fp8, MXFP8, MXFP6 and MXFP4 rows only; "
+            f"got Q/K={fmt.name}, V={v_fmt.name}"
         )
     if return_lse:
-        _check_lse_capable(fmt, fmt)
+        _check_lse_capable(fmt, v_fmt)
     recipe = _resolve_raw_recipe(
-        fmt, fmt, fmt, q_scale_mode, k_scale_mode, v_scale_mode, sparse=True
+        fmt, fmt, v_fmt, q_scale_mode, k_scale_mode, v_scale_mode, sparse=True
     )
     q_scale_mode, k_scale_mode, v_scale_mode = recipe.scale_modes
     operands = mha_v4_operands(
-        fmt, fmt, fmt, q_scale_mode, k_scale_mode, v_scale_mode, recipe.v_pack
+        fmt, fmt, v_fmt, q_scale_mode, k_scale_mode, v_scale_mode, recipe.v_pack
     )
     block_tile = mha_v4_block_tile(operands, MHA_V4_SOL3_MODE)
-    _check_block_tile(fmt, fmt, fmt, operands, MHA_V4_SOL3_MODE, block_tile)
+    _check_block_tile(fmt, fmt, v_fmt, operands, MHA_V4_SOL3_MODE, block_tile)
     plan = sol3_prepare(
         q,
         k,
@@ -3986,9 +3991,9 @@ def mha_v4_sol3(
         local_band=local_band,
         v_absmax=fmt in (AttentionFormat.MXFP6, AttentionFormat.MXFP4),
     )
-    if recipe.kind == _RawRecipeKind.FP8:
+    if recipe.kind in _SOL3_PER_TENSOR_V_INPUTS:
         k_mean = _k_mean(k, recipe.kind)
-        args, kwargs = _sol3_fp8_inputs(q, k, v, plan, k_mean)
+        args, kwargs = _SOL3_PER_TENSOR_V_INPUTS[recipe.kind](q, k, v, plan, k_mean)
         return _with_k_mean_in_lse(
             mha_v4_packed(
                 *args,
@@ -4132,7 +4137,72 @@ def _sol3_fp8_inputs(
         fp8,
         fp8,
     )
-    return args, {
+    return args, _sol3_plan_kwargs(plan, mean_k, mean_v)
+
+
+def _sol3_bf16fp8_inputs(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    plan: dict,
+    k_mean: Optional[Tensor],  # noqa: UP045
+) -> tuple[tuple, dict]:
+    """The operands of a BF16/FP8 Sol^3 launch. Q and K stay BF16, with placeholder descales the
+    NONE scale mode ignores, so only V and its block means are quantized, under V's scale."""
+    v_quantized, v_descale = quantize_fp8(v)
+    mean_v = quantize_fp8_under_scale(plan["mean_v"], v_descale)
+    bf16 = AttentionFormat.BF16
+    args = (
+        q,
+        k,
+        v_quantized,
+        q,
+        k,
+        v_descale,
+        bf16,
+        bf16,
+        AttentionFormat.FP8_E4M3,
+    )
+    return args, _sol3_plan_kwargs(plan, plan["mean_k"], mean_v)
+
+
+def _sol3_i8fp8_inputs(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    plan: dict,
+    k_mean: Optional[Tensor],  # noqa: UP045
+) -> tuple[tuple, dict]:
+    """The quantized operands of an i8fp8 Sol^3 launch: Q and K quantized per tensor to INT8 as
+    mha_v4_sol does, K less its smoothing shift, and V per tensor to FP8. The plan's block means
+    take K's shift and K's and V's scales."""
+    mean_k = plan["mean_k"]
+    if k_mean is not None:
+        # INT8's quantizer takes no mean, so the subtraction is materialised, as in mha_v4().
+        k = (k.float() - k_mean.unsqueeze(1)).to(k.dtype)
+        mean_k = (mean_k.float() - k_mean.unsqueeze(1)).to(mean_k.dtype)
+    q_quantized, q_descale = quantize_int8(q)
+    k_quantized, k_descale = quantize_int8(k)
+    v_quantized, v_descale = quantize_fp8(v)
+    mean_k = quantize_int8_under_scale(mean_k, k_descale)
+    mean_v = quantize_fp8_under_scale(plan["mean_v"], v_descale)
+    int8 = AttentionFormat.INT8
+    args = (
+        q_quantized,
+        k_quantized,
+        v_quantized,
+        q_descale,
+        k_descale,
+        v_descale,
+        int8,
+        int8,
+        AttentionFormat.FP8_E4M3,
+    )
+    return args, _sol3_plan_kwargs(plan, mean_k, mean_v)
+
+
+def _sol3_plan_kwargs(plan: dict, mean_k: Tensor, mean_v: Tensor) -> dict:
+    return {
         "kv_block_indices": plan["kv_block_indices"],
         "lut_start": plan["lut_start"],
         "lut_count": plan["lut_count"],
@@ -4143,6 +4213,25 @@ def _sol3_fp8_inputs(
         "token_start": plan["token_start"],
         "token_count": plan["token_count"],
     }
+
+
+_SOL3_PER_TENSOR_V_INPUTS = {
+    _RawRecipeKind.FP8: _sol3_fp8_inputs,
+    _RawRecipeKind.BF16_FP8: _sol3_bf16fp8_inputs,
+    _RawRecipeKind.INT8_FP8: _sol3_i8fp8_inputs,
+}
+
+# (Q/K, V) formats with a Sol^3 row; MXFP8 is FP8 under E8M0 scale modes.
+_SOL3_FORMATS = frozenset(
+    {
+        (AttentionFormat.BF16, AttentionFormat.BF16),
+        (AttentionFormat.BF16, AttentionFormat.FP8_E4M3),
+        (AttentionFormat.FP8_E4M3, AttentionFormat.FP8_E4M3),
+        (AttentionFormat.INT8, AttentionFormat.FP8_E4M3),
+        (AttentionFormat.MXFP6, AttentionFormat.MXFP6),
+        (AttentionFormat.MXFP4, AttentionFormat.MXFP4),
+    }
+)
 
 
 def _sol3_mxfp8_inputs(

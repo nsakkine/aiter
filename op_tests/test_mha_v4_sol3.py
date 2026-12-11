@@ -5,8 +5,9 @@
 
 The emulation computes, per work item, the softmax over its Full blocks and selected keys plus
 one pooled column per other block, weighted by that block's remaining keys, from the tensors
-sol3_prepare() returned. FP8, MXFP8, MXFP6 and MXFP4 are held to the error their dense MHA v4
-rows make against BF16 on the same operands, since their quantization dominates. Run as a script:
+sol3_prepare() returned. FP8, BF16/FP8, i8fp8, MXFP8, MXFP6 and MXFP4 are held to the error their
+dense MHA v4 rows make against BF16 on the same operands, since their quantization dominates. Run
+as a script:
 python3 op_tests/test_mha_v4_sol3.py
 """
 
@@ -44,6 +45,12 @@ class Recipe(NamedTuple):
     fmt: AttentionFormat
     # None takes the format's canonical scale modes.
     scale_modes: Optional[tuple[AttentionScaleMode, ...]] = None  # noqa: UP045
+    # None is Q's and K's format.
+    v_format: Optional[AttentionFormat] = None  # noqa: UP045
+
+    @property
+    def formats(self) -> tuple[AttentionFormat, AttentionFormat, AttentionFormat]:
+        return self.fmt, self.fmt, self.v_format or self.fmt
 
     @property
     def modes(self) -> dict:
@@ -54,11 +61,18 @@ class Recipe(NamedTuple):
             zip(("q_scale_mode", "k_scale_mode", "v_scale_mode"), self.scale_modes)
         )
 
+    @property
+    def sol3(self) -> dict:
+        """The format and scale-mode keyword arguments of mha_v4_sol3."""
+        return dict(qkv_format=self.fmt, v_format=self.v_format, **self.modes)
+
 
 E8M0 = AttentionScaleMode.E8M0_PER_1X32
 BF16_RECIPE = Recipe("BF16", BF16)
 QUANTIZED = (
     Recipe("FP8", FP8),
+    Recipe("BF16FP8", BF16, v_format=FP8),
+    Recipe("I8FP8", AttentionFormat.INT8, v_format=FP8),
     Recipe("MXFP8", FP8, (E8M0, E8M0, AttentionScaleMode.F32_PER_TENSOR)),
     Recipe("MXFP6", MXFP6),
     Recipe("MXFP4", MXFP4),
@@ -184,21 +198,24 @@ def test_case(case, seed):
 
 
 def _plan_tile(recipe):
-    fmt = recipe.fmt
+    formats = recipe.formats
     v_pack = (
-        AttentionPack.V_FOR_FP6_P if fmt in (MXFP6, MXFP4) else AttentionPack.DEFAULT
+        AttentionPack.V_FOR_FP6_P
+        if recipe.fmt in (MXFP6, MXFP4)
+        else AttentionPack.DEFAULT
     )
-    modes = recipe.scale_modes or scale_modes_for_formats(fmt, fmt, fmt)
+    modes = recipe.scale_modes or scale_modes_for_formats(*formats)
     return mha_v4_block_tile(
-        mha_v4_operands(fmt, fmt, fmt, *modes, v_pack), MHA_V4_SOL3_MODE
+        mha_v4_operands(*formats, *modes, v_pack), MHA_V4_SOL3_MODE
     )
 
 
 def _dense_floor(recipe, q, k, v):
     """The relative error, worst-row cosine and max-abs LSE error of the recipe's dense row
     against BF16 dense."""
-    fmt = recipe.fmt
-    dense, dense_lse = mha_v4(q, k, v, fmt, fmt, fmt, return_lse=True, **recipe.modes)
+    dense, dense_lse = mha_v4(
+        q, k, v, *recipe.formats, return_lse=True, **recipe.modes
+    )
     ref, ref_lse = mha_v4(q, k, v, BF16, BF16, BF16, return_lse=True)
     return (
         rel(dense, ref),
@@ -211,7 +228,7 @@ def test_case_quantized(recipe, case, seed):
     q, k, v = operands(*case, seed=seed)
     tile = _plan_tile(recipe)
     plan = sol3_prepare(q, k, v, BLOCK_M=tile[0], BLOCK_N=tile[1])
-    sol3 = dict(qkv_format=recipe.fmt, **recipe.modes)
+    sol3 = recipe.sol3
     name = recipe.name
     out, lse = mha_v4_sol3(q, k, v, return_lse=True, **sol3)
     ref, ref_lse = emulate(q, k, v, plan, tile)
@@ -253,9 +270,7 @@ def test_rows_without_exact_blocks(recipe):
         q, k, v, beta1=1e9, BLOCK_M=tile[0], BLOCK_N=tile[1], local_band=False
     )
     assert not plan["full_mask"].any() and plan["token_count"].min() > 0
-    out = mha_v4_sol3(
-        q, k, v, beta1=1e9, qkv_format=recipe.fmt, local_band=False, **recipe.modes
-    )
+    out = mha_v4_sol3(q, k, v, beta1=1e9, local_band=False, **recipe.sol3)
     ref, _ = emulate(q, k, v, plan, tile)
     err = rel(out, ref)
     bound = 1.25 * _dense_floor(recipe, q, k, v)[0] if recipe in QUANTIZED else 1e-2
@@ -313,7 +328,7 @@ def test_fused_v_quantization(case, seed):
 
 def test_compile(recipe=BF16_RECIPE):
     q, k, v = operands(2, 3000, 3000, 4, 2, seed=5)
-    sol3 = dict(qkv_format=recipe.fmt, **recipe.modes)
+    sol3 = recipe.sol3
     eager = mha_v4_sol3(q, k, v, **sol3)
     compiled = torch.compile(mha_v4_sol3, fullgraph=True, dynamic=False)(
         q, k, v, **sol3

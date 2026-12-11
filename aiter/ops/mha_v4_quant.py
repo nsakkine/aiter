@@ -441,6 +441,27 @@ def quantize_fp8_under_scale(
     return output
 
 
+def quantize_int8_under_scale(input: Tensor, scale: Tensor) -> Tensor:
+    """INT8-quantize `input` under an existing per-tensor `scale`, as quantize_fp8_under_scale
+    does for FP8, for Sol^3's pooled INT8 K. Means never exceed the amax that set the scale."""
+    if not input.is_contiguous():
+        raise ValueError(
+            "INT8 quantization under a given scale requires contiguous input"
+        )
+    numel = input.numel()
+    output = input.new_empty(input.shape, dtype=torch.int8)
+    mha_v4_per_tensor_quant_kernel[(triton.cdiv(numel, MHA_V4_PER_TENSOR_BLOCK_SIZE),)](
+        input,
+        output,
+        scale,
+        numel,
+        IS_INT8=True,
+        BLOCK_SIZE=MHA_V4_PER_TENSOR_BLOCK_SIZE,
+        num_warps=8,
+    )
+    return output
+
+
 def block_scale_storage(
     input: Tensor,
     batch: int,

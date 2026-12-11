@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sol^3 (mode 4) vs Sol-Attn (mode 2) and dense on Wan 2.2 self-attention, BF16, FP8, MXFP8,
-MXFP6 or MXFP4.
+"""Sol^3 (mode 4) vs Sol-Attn (mode 2) and dense on Wan 2.2 self-attention, BF16, BF16/FP8, FP8,
+i8fp8, MXFP8, MXFP6 or MXFP4.
 
 Both sparse paths route from the data, so their work depends on it, and an iid random input
 routes to a near uniform selection that says nothing about a real one. The default input is a
@@ -12,7 +12,7 @@ and v of shape [S, H, 128]; heads are tiled up to the Ulysses head count).
 
 Each row reports the routing (sol3_prepare / sol_prepare) and kernel times apart, so the cost of
 the three level selection is visible, and the error of each output against BF16 dense. Under
---format fp8, mxfp8, mxfp6 or mxfp4 every path takes the same BF16 operands and quantizes them
+--format other than bf16 every path takes the same BF16 operands and quantizes them
 itself; the Sol^3 rows time that quantization (Q, K, V, the pooled K and V, and for MXFP6 and MXFP4
 the FP8 V copy the token pass gathers from) apart from the kernel, and the header gives the dense
 row's own error for scale. mha_v4_sol has no MXFP8 entry, so under mxfp8 the Sol-Attn row is
@@ -25,7 +25,7 @@ Usage:
     python bench_sol3.py                              # 720p, Ulysses 1 and 8
     python bench_sol3.py --resolution 480p --beta3 1.0 1.125 1.5
     python bench_sol3.py --dump wan22_layer.pt --ulysses 1
-    python bench_sol3.py --format bf16 fp8 mxfp8 mxfp6 mxfp4
+    python bench_sol3.py --format bf16 bf16fp8 fp8 i8fp8 mxfp8 mxfp6 mxfp4
 """
 
 import argparse
@@ -44,7 +44,7 @@ from aiter.ops.mha_v4 import (
     _k_mean,
     _RawRecipeKind,
     _resolve_raw_recipe,
-    _sol3_fp8_inputs,
+    _SOL3_PER_TENSOR_V_INPUTS,
     _sol3_mxfp4_inputs,
     _sol3_mxfp6_inputs,
     _sol3_mxfp8_inputs,
@@ -69,13 +69,15 @@ MXFP6 = AttentionFormat.MXFP6
 MXFP4 = AttentionFormat.MXFP4
 NONE = AttentionScaleMode.NONE
 E8M0 = AttentionScaleMode.E8M0_PER_1X32
-# A format and the scale modes of its recipe; None takes the format's canonical ones.
+# Q/K's format, the scale modes of its recipe and V's format; None takes the canonical modes.
 FORMATS = {
-    "bf16": (BF16, None),
-    "fp8": (FP8, None),
-    "mxfp8": (FP8, (E8M0, E8M0, AttentionScaleMode.F32_PER_TENSOR)),
-    "mxfp6": (MXFP6, None),
-    "mxfp4": (MXFP4, None),
+    "bf16": (BF16, None, BF16),
+    "bf16fp8": (BF16, None, FP8),
+    "fp8": (FP8, None, FP8),
+    "i8fp8": (AttentionFormat.INT8, None, FP8),
+    "mxfp8": (FP8, (E8M0, E8M0, AttentionScaleMode.F32_PER_TENSOR), FP8),
+    "mxfp6": (MXFP6, None, MXFP6),
+    "mxfp4": (MXFP4, None, MXFP4),
 }
 
 
@@ -147,11 +149,12 @@ def sol3_kernel(q, k, v, plan, block_tile):
 
 
 def quantized_sol3_kernel(recipe, q, k, v, plan, block_tile):
-    """mha_v4_sol3's FP8, MXFP8, MXFP6 or MXFP4 launch over a fixed plan, and its input
-    quantization apart."""
+    """mha_v4_sol3's quantized launch over a fixed plan, and its input quantization apart."""
     k_mean = _k_mean(k, recipe.kind)
-    if recipe.kind == _RawRecipeKind.FP8:
-        quantize = functools.partial(_sol3_fp8_inputs, q, k, v, plan, k_mean)
+    if recipe.kind in _SOL3_PER_TENSOR_V_INPUTS:
+        quantize = functools.partial(
+            _SOL3_PER_TENSOR_V_INPUTS[recipe.kind], q, k, v, plan, k_mean
+        )
     else:
         inputs = {
             _RawRecipeKind.MXFP8: _sol3_mxfp8_inputs,
@@ -176,20 +179,24 @@ def quantized_sol3_kernel(recipe, q, k, v, plan, block_tile):
 
 def run(q, k, v, args, name):
     bench = functools.partial(triton.testing.do_bench, warmup=args.warmup, rep=args.rep)
-    fmt, scale_modes = FORMATS[name]
+    fmt, scale_modes, v_fmt = FORMATS[name]
     modes = scale_mode_kwargs(scale_modes)
     recipe = _resolve_raw_recipe(
-        fmt, fmt, fmt, *(scale_modes or (None,) * 3), sparse=True
+        fmt, fmt, v_fmt, *(scale_modes or (None,) * 3), sparse=True
     )
     v_pack = recipe.v_pack if fmt in (MXFP6, MXFP4) else AttentionPack.DEFAULT
     operands = mha_v4_operands(
-        fmt, fmt, fmt, *(scale_modes or scale_modes_for_formats(fmt, fmt, fmt)), v_pack
+        fmt,
+        fmt,
+        v_fmt,
+        *(scale_modes or scale_modes_for_formats(fmt, fmt, v_fmt)),
+        v_pack,
     )
     block_tile = mha_v4_block_tile(operands, MHA_V4_SOL3_MODE)
     ref = mha_v4(q, k, v, BF16, BF16, BF16, softmax_scale=SOFTMAX_SCALE)
 
     def dense():
-        return mha_v4(q, k, v, fmt, fmt, fmt, softmax_scale=SOFTMAX_SCALE, **modes)
+        return mha_v4(q, k, v, fmt, fmt, v_fmt, softmax_scale=SOFTMAX_SCALE, **modes)
 
     dense_ms = bench(dense)
     logger.info(
@@ -209,7 +216,7 @@ def run(q, k, v, args, name):
 
     def sol():
         return mha_v4_sol(
-            q, k, v, fmt, fmt, fmt, beta=args.sol_beta, softmax_scale=SOFTMAX_SCALE
+            q, k, v, fmt, fmt, v_fmt, beta=args.sol_beta, softmax_scale=SOFTMAX_SCALE
         )
 
     if recipe.kind != _RawRecipeKind.MXFP8:
@@ -247,7 +254,7 @@ def run(q, k, v, args, name):
             + plan["token_count"].float().mean().item() / num_keys
         )
         route_ms = bench(route)
-        if fmt != BF16:
+        if recipe.kind != _RawRecipeKind.BF16:
             quantize, kernel = quantized_sol3_kernel(recipe, q, k, v, plan, block_tile)
             quant = f"{bench(quantize):.3f}"
         else:
@@ -265,6 +272,7 @@ def run(q, k, v, args, name):
                 beta3,
                 softmax_scale=SOFTMAX_SCALE,
                 qkv_format=fmt,
+                v_format=v_fmt,
                 **modes,
             )
 
@@ -317,7 +325,7 @@ def main() -> int:
         nargs="+",
         default=["bf16"],
         choices=sorted(FORMATS),
-        help="Q/K/V format(s) of every path",
+        help="recipe(s) of every path",
     )
     parser.add_argument("--warmup", type=int, default=25, help="do_bench warmup ms")
     parser.add_argument("--rep", type=int, default=100, help="do_bench rep ms")
